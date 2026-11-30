@@ -11,7 +11,7 @@ Always prefer the persistent **`codex-bridge_app-server`** MCP server tools (`co
 
 1. **Avoid Session Lock Conflicts & Understand Snapshot Boundaries**
    - Use `codex_thread_list` and `codex_thread_read` to inspect sessions. Both read persisted SQLite/rollout history (`snapshotSource: "persisted_state_db"` / `"persisted_rollout_history"`) without calling `thread/resume`, so `Codex.app` never hits `"Conversation opened in another application"`. Note that unpersisted in-flight tokens inside an actively streaming `Codex.app` window only appear once flushed to disk.
-   - When continuing from a thread that may be open in `Codex.app`, use `codex_turn_send` with **`mode: "fork"`** (`threadId` set to the source thread). `mode: "fork"` and `mode: "resume"` automatically inherit the source thread's sandbox, approval policy, and reviewer settings unless you explicitly pass overrides.
+   - When continuing from a thread that may be open in `Codex.app`, use `codex_turn_send` with **`mode: "fork"`** (`threadId` set to the source thread). `mode: "fork"` and `mode: "resume"` automatically inherit the source thread's sandbox, approval policy, and reviewer settings unless you explicitly pass overrides. Note that when a persisted thread with custom `writableRoots` is cold-reloaded on `resume`, upstream Codex portability checks may drop those path grants (and the network flag from that saved policy) — re-pass `networkAccess` / `writableRoots` explicitly when deterministic overrides are required.
    - Once all active turns and pending approvals on a thread finish, `codex-bridge` automatically unsubscribes so the thread can be opened in `Codex.app` without lock contention.
 
 2. **Poll Long Tasks Safely (`waitTimeoutMs` & `codex_turn_status`)**
@@ -35,6 +35,8 @@ Always prefer the persistent **`codex-bridge_app-server`** MCP server tools (`co
 
 - **Start Read-Only for Advisory Work, Escalate When Needed**:
   - For code reviews, diagnosis, and design consultations, always pass the target repo's absolute `cwd` and default to read-only (`codex_review_start`, or `codex_turn_send` with `sandbox: "read-only"`, `approvalPolicy: "never"`, `approvalHandling: "decline"`).
+  - **Read-Only Networked Investigation**: Decouple filesystem writes from network access by passing `sandbox: "read-only"`, `networkAccess: true`, `approvalPolicy: "never"`, `approvalHandling: "decline"` — shell commands remain strictly read-only on disk while able to query remote APIs/services.
+  - **Cache-Writing CLIs (`writableRoots`)**: If a diagnostic CLI needs to write local auth tokens or cache files and fails under `read-only`, switch to `sandbox: "workspace-write"` with targeted `writableRoots: ["/abs/path/to/cache"]` (and `networkAccess: true` as needed). `writableRoots` requires absolute paths and is rejected outside `workspace-write` mode.
   - Treat read-only as a sensible default, not a straitjacket: if a reproduction test needs temporary writes, either run it locally and feed observed results back to Codex, or use `workspace-write` + `approvalHandling: "defer"` when the user wants Codex to run tests or make edits. Feel free to delegate standalone coding tasks, refactors, or adversarial edge-case test generation when Codex is a good fit.
 - **Reasoning Depth (`high` / `xhigh`)**:
   - Prioritize rigor over speed: default to `effort: "high"` on `codex_turn_send`, and use `"xhigh"` for stubborn bugs, concurrency/security issues, or high-stakes architectural trade-offs. (`codex_review_start` uses Codex's native reviewer config.)
@@ -56,7 +58,7 @@ Always prefer the persistent **`codex-bridge_app-server`** MCP server tools (`co
 | Check auth, Computer Use (`cua_repl`), skills & sections | `codex_capabilities` | `{ cwd? }` |
 | Browse persisted Codex Desktop threads | `codex_thread_list` | `{ cwd?, searchTerm?, sectionId?, archived?, cursor?, limit? }` |
 | Read persisted thread turns (lock-free) | `codex_thread_read` | `{ threadId, turnLimit?: 5, cursor?, itemsView? }` |
-| Run new task / fork Desktop thread / Computer Use | `codex_turn_send` | `{ mode?: "new" \| "fork" \| "resume", prompt, threadId?, cwd?, title?, sectionId?, useComputerUse?, approvalHandling? }` |
+| Run new task / fork Desktop thread / Computer Use | `codex_turn_send` | `{ mode?: "new" \| "fork" \| "resume", prompt, threadId?, cwd?, sandbox?, networkAccess?, writableRoots?, title?, sectionId?, useComputerUse?, approvalHandling? }` |
 | Poll in-progress turn | `codex_turn_status` | `{ threadId, turnId, waitTimeoutMs? }` |
 | Reply to command / permission / MCP approval | `codex_approval_respond` | `{ approvalId, decision, scope?, content?, answers? }` |
 | List active approval callbacks | `codex_pending_approvals` | `{ threadId?, turnId? }` |

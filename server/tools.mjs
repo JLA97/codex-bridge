@@ -158,7 +158,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_turn_send",
     description:
-      "Send a task/turn to Codex via codex app-server. Supports creating a new thread ('new'), branching from persisted Codex Desktop history ('fork'), or continuing an idle thread ('resume'). Supports macOS Computer Use (`useComputerUse: true`) and interactive approval forwarding (`approvalHandling: 'defer'`). Returns `running_in_background` after `waitTimeoutMs` (default 45000ms) with `threadId` and `turnId` for `codex_turn_status`.",
+      "Send a task/turn to Codex via codex app-server. Supports creating a new thread ('new'), branching from persisted Codex Desktop history ('fork'), or continuing an idle thread ('resume'). Supports decoupled sandbox network access (`networkAccess`) and extra writable directories (`writableRoots`), macOS Computer Use (`useComputerUse: true`), and interactive approval forwarding (`approvalHandling: 'defer'`). Returns `running_in_background` after `waitTimeoutMs` (default 45000ms) with `threadId` and `turnId` for `codex_turn_status`.",
     inputSchema: {
       type: "object",
       properties: {
@@ -208,6 +208,17 @@ export const TOOL_DEFINITIONS = [
           enum: ["read-only", "workspace-write", "danger-full-access"],
           description:
             "Sandbox mode override. Defaults to 'workspace-write' on 'new', or inherits thread setting on 'fork'/'resume'.",
+        },
+        networkAccess: {
+          type: "boolean",
+          description:
+            "Override whether shell commands inside the sandbox may access the network for this turn and subsequent turns (e.g. combine with sandbox='read-only' for read-only networked investigation). Omit to inherit the thread or sandbox default.",
+        },
+        writableRoots: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional additional absolute directory paths (without '..' segments) writable in 'workspace-write' mode for this turn and subsequent turns (merged with existing writableRoots; may be filtered on cold reload). Rejected in non-'workspace-write' modes.",
         },
         approvalPolicy: {
           type: "string",

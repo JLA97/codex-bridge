@@ -9,6 +9,238 @@ const DEFAULT_WAIT_TIMEOUT_MS = 45_000;
 
 const VALID_DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
 const HUMAN_COMMAND_DECISIONS = new Set(["accept", "decline", "cancel"]);
+const SANDBOX_MODE_TO_POLICY_TYPE = Object.freeze(
+  Object.assign(Object.create(null), {
+    "read-only": "readOnly",
+    "workspace-write": "workspaceWrite",
+    "danger-full-access": "dangerFullAccess",
+  })
+);
+
+function hasParentTraversalSegment(p, platform) {
+  const segments = platform === "win32" ? p.split(/[\\/]/) : p.split("/");
+  return segments.includes("..");
+}
+
+function isValidAbsolutePath(p, platform) {
+  if (typeof p !== "string" || p.length === 0 || !p.trim() || p.includes("\0")) {
+    return false;
+  }
+  if (hasParentTraversalSegment(p, platform)) {
+    return false;
+  }
+  if (platform === "win32") {
+    // Accept standard drive-letter paths (C:\... or C:/...) or standard UNC paths (\\host\share... or //host/share...).
+    // Reject drive-relative roots ("\work"), bare servers ("\\server"), and device/verbatim namespaces ("\\.\...", "\\?\...").
+    const isDrive = /^[a-zA-Z]:[\\/]/.test(p);
+    const isUnc = /^(?:\\\\|\/\/)(?![.?](?:[\\/]|$))[^\\/]+[\\/][^\\/]+/.test(p);
+    return isDrive || isUnc;
+  }
+  return path.posix.isAbsolute(p);
+}
+
+function normalizeAbsolutePath(p, platform) {
+  const pathMod = platform === "win32" ? path.win32 : path.posix;
+  return pathMod.resolve(p);
+}
+
+function dedupeKeyForPath(p, platform) {
+  const normalized = isValidAbsolutePath(p, platform) ? normalizeAbsolutePath(p, platform) : p;
+  return platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
+export function validateSandboxOverrideInputs(
+  { networkAccess, writableRoots, effectiveSandbox } = {},
+  runtime = {}
+) {
+  const platform = runtime.platform ?? process.platform;
+
+  if (networkAccess !== undefined && typeof networkAccess !== "boolean") {
+    throw new Error(
+      `Invalid 'networkAccess' value: expected a boolean, got ${
+        networkAccess === null ? "null" : typeof networkAccess
+      }.`
+    );
+  }
+
+  const normalizedWritableRoots = [];
+  if (writableRoots !== undefined) {
+    if (!Array.isArray(writableRoots)) {
+      throw new Error(
+        `Invalid 'writableRoots' value: expected an array of absolute directory paths, got ${
+          writableRoots === null ? "null" : typeof writableRoots
+        }.`
+      );
+    }
+    const seen = new Set();
+    for (let i = 0; i < writableRoots.length; i++) {
+      const raw = writableRoots[i];
+      if (typeof raw === "string" && hasParentTraversalSegment(raw, platform)) {
+        throw new Error(
+          `Invalid writableRoots[${i}] (${JSON.stringify(raw)}): path must not contain '..' segments.`
+        );
+      }
+      if (!isValidAbsolutePath(raw, platform)) {
+        throw new Error(
+          `Invalid writableRoots[${i}] (${JSON.stringify(raw)}): expected a non-empty absolute path.`
+        );
+      }
+      const normalized = normalizeAbsolutePath(raw, platform);
+      const key = dedupeKeyForPath(normalized, platform);
+      if (!seen.has(key)) {
+        seen.add(key);
+        normalizedWritableRoots.push(normalized);
+      }
+    }
+  }
+
+  const hasNetworkOverride = networkAccess !== undefined;
+  const hasWritableRoots = normalizedWritableRoots.length > 0;
+
+  if (effectiveSandbox !== undefined) {
+    if (
+      typeof effectiveSandbox !== "string" ||
+      !Object.hasOwn(SANDBOX_MODE_TO_POLICY_TYPE, effectiveSandbox)
+    ) {
+      throw new Error(
+        `Unsupported sandbox mode '${String(effectiveSandbox)}'. Allowed: ${Object.keys(SANDBOX_MODE_TO_POLICY_TYPE).join(", ")}.`
+      );
+    }
+    if (hasWritableRoots && effectiveSandbox !== "workspace-write") {
+      throw new Error(
+        `'writableRoots' is only supported in 'workspace-write' sandbox mode (got '${effectiveSandbox}').`
+      );
+    }
+    if (effectiveSandbox === "danger-full-access" && networkAccess === false) {
+      throw new Error(
+        "Cannot set networkAccess=false when sandbox is 'danger-full-access' (danger-full-access cannot disable network access separately)."
+      );
+    }
+  }
+
+  return {
+    hasNetworkOverride,
+    hasWritableRoots,
+    hasSandboxOverride: hasNetworkOverride || hasWritableRoots,
+    normalizedWritableRoots,
+  };
+}
+
+export function resolveTurnSandboxPolicy(
+  { sandbox, mode = "new", networkAccess, writableRoots, threadSandbox } = {},
+  runtime = {}
+) {
+  const platform = runtime.platform ?? process.platform;
+  const effectiveSandbox = sandbox ?? (mode === "new" ? "workspace-write" : undefined);
+  const { hasNetworkOverride, hasWritableRoots, hasSandboxOverride, normalizedWritableRoots } =
+    validateSandboxOverrideInputs(
+      { networkAccess, writableRoots, effectiveSandbox },
+      runtime
+    );
+
+  if (!hasSandboxOverride) {
+    return undefined;
+  }
+
+  if (
+    !threadSandbox ||
+    typeof threadSandbox !== "object" ||
+    typeof threadSandbox.type !== "string"
+  ) {
+    throw new Error(
+      "Cannot apply 'networkAccess'/'writableRoots' override: codex app-server did not return a baseline 'sandbox' policy on threadInfo."
+    );
+  }
+
+  if (effectiveSandbox !== undefined) {
+    const expectedType = SANDBOX_MODE_TO_POLICY_TYPE[effectiveSandbox];
+    if (threadSandbox.type !== expectedType) {
+      throw new Error(
+        `Cannot apply 'networkAccess'/'writableRoots' override: requested sandbox '${effectiveSandbox}' ('${expectedType}'), but thread baseline sandbox is '${threadSandbox.type}'.`
+      );
+    }
+  }
+
+  switch (threadSandbox.type) {
+    case "readOnly": {
+      if (hasWritableRoots) {
+        throw new Error(
+          "'writableRoots' is only supported in 'workspace-write' sandbox mode (current thread baseline is 'readOnly')."
+        );
+      }
+      return {
+        ...threadSandbox,
+        type: "readOnly",
+        networkAccess,
+      };
+    }
+
+    case "workspaceWrite": {
+      let mergedWritableRoots;
+      if (hasWritableRoots) {
+        const baseRoots = Array.isArray(threadSandbox.writableRoots)
+          ? threadSandbox.writableRoots
+          : [];
+        const seen = new Set();
+        mergedWritableRoots = [];
+        for (const existing of baseRoots) {
+          if (typeof existing !== "string" || !existing) continue;
+          const key = dedupeKeyForPath(existing, platform);
+          if (!seen.has(key)) {
+            seen.add(key);
+            mergedWritableRoots.push(existing);
+          }
+        }
+        for (const added of normalizedWritableRoots) {
+          const key = dedupeKeyForPath(added, platform);
+          if (!seen.has(key)) {
+            seen.add(key);
+            mergedWritableRoots.push(added);
+          }
+        }
+      }
+      return {
+        ...threadSandbox,
+        type: "workspaceWrite",
+        ...(hasNetworkOverride ? { networkAccess } : {}),
+        ...(hasWritableRoots ? { writableRoots: mergedWritableRoots } : {}),
+      };
+    }
+
+    case "externalSandbox": {
+      if (hasWritableRoots) {
+        throw new Error(
+          "'writableRoots' is only supported in 'workspace-write' sandbox mode (current thread baseline is 'externalSandbox')."
+        );
+      }
+      return {
+        ...threadSandbox,
+        type: "externalSandbox",
+        networkAccess: networkAccess ? "enabled" : "restricted",
+      };
+    }
+
+    case "dangerFullAccess": {
+      if (hasWritableRoots) {
+        throw new Error(
+          "'writableRoots' is only supported in 'workspace-write' sandbox mode (current thread baseline is 'dangerFullAccess')."
+        );
+      }
+      if (networkAccess === false) {
+        throw new Error(
+          "Cannot set networkAccess=false when thread baseline sandbox is 'dangerFullAccess' (danger-full-access cannot disable network access separately)."
+        );
+      }
+      // Network access is already unrestricted in dangerFullAccess; omit sandboxPolicy to avoid rebuilding profile.
+      return undefined;
+    }
+
+    default:
+      throw new Error(
+        `Cannot apply 'networkAccess'/'writableRoots' override: unsupported baseline sandbox policy type '${threadSandbox.type}'.`
+      );
+  }
+}
 
 function findWindowsCodexFromPath(env = process.env, fileExists = existsSync) {
   const rawPath = env.PATH ?? env.Path ?? "";
@@ -327,6 +559,8 @@ export class CodexAppServerClient {
     this.turns = new Map(); // `${threadId}:${turnId}` -> TurnTracker
     this.latestTurnByThread = new Map(); // threadId -> TurnTracker
     this.pendingTurnPolicyByThread = new Map(); // threadId -> policy for a turn currently starting
+    this.pendingTurnPolicyOwnerByThread = new Map(); // threadId -> Symbol owner for pendingTurnPolicyByThread
+    this.inFlightTurnStartsByThread = new Map(); // threadId -> Set<Symbol> of runTurn calls currently starting
     this.subscribedThreads = new Set(); // threadIds currently subscribed on activeConn
     this.pendingApprovals = new Map(); // approvalId -> { approvalId, rpcId, method, params, createdAt, conn }
     this.resolvedApprovalHistory = new Map(); // approvalId -> { resolvedAt, method, decision }
@@ -694,6 +928,31 @@ export class CodexAppServerClient {
     return false;
   }
 
+  _hasInFlightTurnStartForThread(threadId, excludeToken = null) {
+    const owners = this.inFlightTurnStartsByThread.get(threadId);
+    if (!owners || owners.size === 0) return false;
+    if (excludeToken && owners.size === 1 && owners.has(excludeToken)) return false;
+    return true;
+  }
+
+  _beginInFlightTurnStart(threadId, token) {
+    let owners = this.inFlightTurnStartsByThread.get(threadId);
+    if (!owners) {
+      owners = new Set();
+      this.inFlightTurnStartsByThread.set(threadId, owners);
+    }
+    owners.add(token);
+  }
+
+  _endInFlightTurnStart(threadId, token) {
+    const owners = this.inFlightTurnStartsByThread.get(threadId);
+    if (!owners) return;
+    owners.delete(token);
+    if (owners.size === 0) {
+      this.inFlightTurnStartsByThread.delete(threadId);
+    }
+  }
+
   _hasPendingApprovalsForThread(threadId) {
     for (const entry of this.pendingApprovals.values()) {
       if (entry.params?.threadId === threadId) return true;
@@ -704,6 +963,7 @@ export class CodexAppServerClient {
   _maybeUnsubscribeThread(threadId) {
     if (!threadId || !this.subscribedThreads.has(threadId)) return;
     if (this._hasActiveTurnForThread(threadId)) return;
+    if (this._hasInFlightTurnStartForThread(threadId)) return;
     if (this._hasPendingApprovalsForThread(threadId)) return;
     this.safeUnsubscribe(threadId).catch(() => {});
   }
@@ -826,6 +1086,7 @@ export class CodexAppServerClient {
         }
         if (p.threadId) {
           this.pendingTurnPolicyByThread.delete(p.threadId);
+          this.pendingTurnPolicyOwnerByThread.delete(p.threadId);
           this._maybeUnsubscribeThread(p.threadId);
         }
         this.touchIdleTimer();
@@ -1128,6 +1389,8 @@ export class CodexAppServerClient {
       model,
       effort,
       sandbox,
+      networkAccess,
+      writableRoots,
       approvalPolicy,
       approvalsReviewer,
       approvalHandling = "defer",
@@ -1141,11 +1404,15 @@ export class CodexAppServerClient {
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new Error("Non-empty 'prompt' string is required.");
     }
+    if (mode !== "new" && mode !== "fork" && mode !== "resume") {
+      throw new Error(`Unsupported mode '${mode}'. Expected 'new', 'fork', or 'resume'.`);
+    }
+    if ((mode === "fork" || mode === "resume") && !inputThreadId) {
+      throw new Error(`threadId is required when mode='${mode}'`);
+    }
     if (ephemeral && sectionId !== undefined && sectionId !== null) {
       throw new Error("Cannot combine ephemeral=true with sectionId (ephemeral threads cannot be placed in sections).");
     }
-
-    await this.ensureConnected();
 
     // Only apply opinionated defaults on 'new'; 'fork' and 'resume' inherit the source thread's settings unless explicitly overridden.
     const effectiveSandbox = sandbox ?? (mode === "new" ? "workspace-write" : undefined);
@@ -1153,60 +1420,113 @@ export class CodexAppServerClient {
       approvalPolicy ?? (mode === "new" ? "on-request" : undefined);
     const effectiveReviewer = approvalsReviewer ?? (mode === "new" ? "user" : undefined);
 
+    const sandboxValidation = validateSandboxOverrideInputs({
+      networkAccess,
+      writableRoots,
+      effectiveSandbox,
+    });
+    if (
+      mode === "resume" &&
+      sandboxValidation.hasSandboxOverride &&
+      (this._hasActiveTurnForThread(inputThreadId) ||
+        this._hasInFlightTurnStartForThread(inputThreadId))
+    ) {
+      throw new Error(
+        `Cannot apply 'networkAccess'/'writableRoots' override while thread '${inputThreadId}' has an active turn; wait for the turn to complete or use mode='fork'.`
+      );
+    }
+
+    const startToken = Symbol("runTurn");
+    let trackedStartThreadId = null;
+    if (mode === "resume") {
+      trackedStartThreadId = inputThreadId;
+      this._beginInFlightTurnStart(trackedStartThreadId, startToken);
+    }
+
     let threadInfo;
-    if (mode === "new") {
-      threadInfo = await this.request("thread/start", {
-        cwd: cwd || process.cwd(),
-        ...(model ? { model } : {}),
-        ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
-        ...(effectiveApprovalPolicy !== undefined
-          ? { approvalPolicy: effectiveApprovalPolicy }
-          : {}),
-        ...(effectiveReviewer !== undefined ? { approvalsReviewer: effectiveReviewer } : {}),
-        ephemeral,
-      });
-    } else if (mode === "fork") {
-      if (!inputThreadId) {
-        throw new Error("threadId is required when mode='fork'");
+    try {
+      await this.ensureConnected();
+
+      if (mode === "new") {
+        threadInfo = await this.request("thread/start", {
+          cwd: cwd || process.cwd(),
+          ...(model ? { model } : {}),
+          ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
+          ...(effectiveApprovalPolicy !== undefined
+            ? { approvalPolicy: effectiveApprovalPolicy }
+            : {}),
+          ...(effectiveReviewer !== undefined ? { approvalsReviewer: effectiveReviewer } : {}),
+          ephemeral,
+        });
+      } else if (mode === "fork") {
+        threadInfo = await this.request("thread/fork", {
+          threadId: inputThreadId,
+          ...(cwd ? { cwd } : {}),
+          ...(model ? { model } : {}),
+          ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
+          ...(effectiveApprovalPolicy !== undefined
+            ? { approvalPolicy: effectiveApprovalPolicy }
+            : {}),
+          ...(effectiveReviewer !== undefined ? { approvalsReviewer: effectiveReviewer } : {}),
+          ephemeral,
+          excludeTurns: true,
+        });
+      } else {
+        threadInfo = await this.request("thread/resume", {
+          threadId: inputThreadId,
+          ...(cwd ? { cwd } : {}),
+          ...(model ? { model } : {}),
+          ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
+          ...(effectiveApprovalPolicy !== undefined
+            ? { approvalPolicy: effectiveApprovalPolicy }
+            : {}),
+          ...(effectiveReviewer !== undefined ? { approvalsReviewer: effectiveReviewer } : {}),
+        });
       }
-      threadInfo = await this.request("thread/fork", {
-        threadId: inputThreadId,
-        ...(cwd ? { cwd } : {}),
-        ...(model ? { model } : {}),
-        ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
-        ...(effectiveApprovalPolicy !== undefined
-          ? { approvalPolicy: effectiveApprovalPolicy }
-          : {}),
-        ...(effectiveReviewer !== undefined ? { approvalsReviewer: effectiveReviewer } : {}),
-        ephemeral,
-        excludeTurns: true,
-      });
-    } else if (mode === "resume") {
-      if (!inputThreadId) {
-        throw new Error("threadId is required when mode='resume'");
+    } catch (err) {
+      if (trackedStartThreadId) {
+        this._endInFlightTurnStart(trackedStartThreadId, startToken);
       }
-      threadInfo = await this.request("thread/resume", {
-        threadId: inputThreadId,
-        ...(cwd ? { cwd } : {}),
-        ...(model ? { model } : {}),
-        ...(effectiveSandbox !== undefined ? { sandbox: effectiveSandbox } : {}),
-        ...(effectiveApprovalPolicy !== undefined
-          ? { approvalPolicy: effectiveApprovalPolicy }
-          : {}),
-        ...(effectiveReviewer !== undefined ? { approvalsReviewer: effectiveReviewer } : {}),
-      });
-    } else {
-      throw new Error(`Unsupported mode '${mode}'. Expected 'new', 'fork', or 'resume'.`);
+      throw err;
     }
 
     const threadId = threadInfo?.thread?.id;
     if (!threadId) {
+      if (trackedStartThreadId) {
+        this._endInFlightTurnStart(trackedStartThreadId, startToken);
+      }
       throw new Error("Failed to obtain threadId from codex app-server");
+    }
+    if (trackedStartThreadId && trackedStartThreadId !== threadId) {
+      this._endInFlightTurnStart(trackedStartThreadId, startToken);
+      trackedStartThreadId = null;
+    }
+    if (!trackedStartThreadId) {
+      trackedStartThreadId = threadId;
+      this._beginInFlightTurnStart(trackedStartThreadId, startToken);
     }
     this.subscribedThreads.add(threadId);
 
     const metadataWarnings = [];
     try {
+      if (
+        mode === "resume" &&
+        sandboxValidation.hasSandboxOverride &&
+        threadInfo?.thread?.status?.type === "active"
+      ) {
+        throw new Error(
+          `Cannot apply 'networkAccess'/'writableRoots' override while thread '${threadId}' has an active turn; wait for the turn to complete or use mode='fork'.`
+        );
+      }
+
+      const sandboxPolicy = resolveTurnSandboxPolicy({
+        sandbox,
+        mode,
+        networkAccess,
+        writableRoots,
+        threadSandbox: threadInfo?.sandbox,
+      });
+
       if (title) {
         await this.request("thread/name/set", { threadId, name: title }).catch((err) => {
           metadataWarnings.push(`thread/name/set failed: ${err.message}`);
@@ -1279,8 +1599,23 @@ export class CodexAppServerClient {
         );
       }
 
-      if (!this._hasActiveTurnForThread(threadId)) {
+      if (
+        mode === "resume" &&
+        sandboxValidation.hasSandboxOverride &&
+        (this._hasActiveTurnForThread(threadId) ||
+          this._hasInFlightTurnStartForThread(threadId, startToken))
+      ) {
+        throw new Error(
+          `Cannot apply 'networkAccess'/'writableRoots' override while thread '${threadId}' has an active turn; wait for the turn to complete or use mode='fork'.`
+        );
+      }
+
+      if (
+        !this._hasActiveTurnForThread(threadId) &&
+        !this.pendingTurnPolicyByThread.has(threadId)
+      ) {
         this.pendingTurnPolicyByThread.set(threadId, approvalHandling);
+        this.pendingTurnPolicyOwnerByThread.set(threadId, startToken);
       }
 
       const turnRes = await this.request("turn/start", {
@@ -1291,6 +1626,7 @@ export class CodexAppServerClient {
         ...(model ? { model } : {}),
         ...(approvalPolicy !== undefined ? { approvalPolicy } : {}),
         ...(approvalsReviewer !== undefined ? { approvalsReviewer } : {}),
+        ...(sandboxPolicy !== undefined ? { sandboxPolicy } : {}),
       });
 
       const turnId = turnRes?.turn?.id;
@@ -1299,6 +1635,15 @@ export class CodexAppServerClient {
       }
 
       const tracker = this._getOrCreateTracker(threadId, turnId, approvalHandling);
+      this._endInFlightTurnStart(trackedStartThreadId, startToken);
+      trackedStartThreadId = null;
+      if (this.pendingTurnPolicyOwnerByThread.get(threadId) === startToken) {
+        this.pendingTurnPolicyByThread.delete(threadId);
+        this.pendingTurnPolicyOwnerByThread.delete(threadId);
+      }
+      if (tracker.isTerminal()) {
+        this._maybeUnsubscribeThread(threadId);
+      }
       for (const mw of metadataWarnings) {
         tracker.warnings.push(mw);
       }
@@ -1313,7 +1658,14 @@ export class CodexAppServerClient {
         ...summary,
       };
     } catch (err) {
-      this.pendingTurnPolicyByThread.delete(threadId);
+      if (trackedStartThreadId) {
+        this._endInFlightTurnStart(trackedStartThreadId, startToken);
+        trackedStartThreadId = null;
+      }
+      if (this.pendingTurnPolicyOwnerByThread.get(threadId) === startToken) {
+        this.pendingTurnPolicyByThread.delete(threadId);
+        this.pendingTurnPolicyOwnerByThread.delete(threadId);
+      }
       this._maybeUnsubscribeThread(threadId);
       throw err;
     }
