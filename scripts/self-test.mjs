@@ -1144,3 +1144,541 @@ test("codex_turn_send runTurn sandboxPolicy wiring, pre-flight fail-fast, and un
     assert.equal(unsubscribed, "thr_rpc_err");
   }
 });
+
+test("tokenUsage normalization, strict active telemetry routing, compaction semantics, and codex_thread_read", async () => {
+  const { CodexAppServerClient, normalizeThreadTokenUsage } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+  const { executeTool } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+  );
+
+  // 1. Pure normalization & edge-case matrix
+  assert.equal(normalizeThreadTokenUsage(null), null);
+  assert.equal(normalizeThreadTokenUsage({}), null);
+  assert.deepEqual(
+    normalizeThreadTokenUsage({
+      modelContextWindow: 258400,
+      last: {
+        inputTokens: 21710,
+        cachedInputTokens: 5888,
+        cacheWriteInputTokens: 0,
+        outputTokens: 264,
+        reasoningOutputTokens: 178,
+        totalTokens: 21974,
+      },
+      total: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 20,
+        reasoningOutputTokens: 5,
+        totalTokens: 120,
+      },
+    }),
+    {
+      contextWindow: 258400,
+      contextTokens: 21974,
+      contextUsageRatio: 0.085,
+      lastCacheHitRate: 0.2712,
+      totalCacheHitRate: 0,
+      last: {
+        inputTokens: 21710,
+        cachedInputTokens: 5888,
+        cacheWriteInputTokens: 0,
+        outputTokens: 264,
+        reasoningOutputTokens: 178,
+        totalTokens: 21974,
+      },
+      total: {
+        inputTokens: 100,
+        cachedInputTokens: 0,
+        cacheWriteInputTokens: 0,
+        outputTokens: 20,
+        reasoningOutputTokens: 5,
+        totalTokens: 120,
+      },
+    }
+  );
+
+  // Edge cases: ratio > 1 allowed; zero denominator, cached > input, negative/non-finite -> null
+  {
+    const overWindow = normalizeThreadTokenUsage({
+      modelContextWindow: 200000,
+      last: { inputTokens: 0, cachedInputTokens: 0, totalTokens: 250000 },
+      total: { inputTokens: 100, cachedInputTokens: 150, totalTokens: 150 },
+    });
+    assert.equal(overWindow.contextUsageRatio, 1.25);
+    assert.equal(overWindow.lastCacheHitRate, null);
+    assert.equal(overWindow.totalCacheHitRate, null);
+
+    const invalid = normalizeThreadTokenUsage({
+      modelContextWindow: 0,
+      last: {
+        inputTokens: -5,
+        cachedInputTokens: Number.NaN,
+        outputTokens: Number.POSITIVE_INFINITY,
+        totalTokens: "100",
+      },
+      total: {
+        inputTokens: 50,
+        cachedInputTokens: -1,
+        totalTokens: 60,
+      },
+    });
+    assert.equal(invalid.contextWindow, null);
+    assert.equal(invalid.contextTokens, null);
+    assert.equal(invalid.contextUsageRatio, null);
+    assert.equal(invalid.last, null);
+    assert.equal(invalid.totalCacheHitRate, null);
+    assert.equal(invalid.total.inputTokens, 50);
+    assert.equal(invalid.total.cachedInputTokens, null);
+  }
+
+  // 2. Full sequence: historical replay -> new turn -> 2 token updates -> background poll -> compaction completed -> terminal
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    let unsubscribedCount = 0;
+    client.ensureConnected = async () => ({});
+    client.safeUnsubscribe = async () => {
+      unsubscribedCount++;
+    };
+    client.request = async (method) => {
+      if (method === "thread/resume") {
+        // Simulate cold resume replaying an older turn's tokenUsage before the new turn starts
+        client._handleNotification({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thr_tel",
+            turnId: "turn_old",
+            tokenUsage: {
+              modelContextWindow: 200000,
+              last: { inputTokens: 90000, cachedInputTokens: 0, totalTokens: 95000 },
+              total: { inputTokens: 90000, cachedInputTokens: 0, totalTokens: 95000 },
+            },
+          },
+        });
+        // Missing turnId / threadId notifications must also be ignored
+        client._handleNotification({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thr_tel",
+            tokenUsage: { modelContextWindow: 200000, last: { totalTokens: 99999 } },
+          },
+        });
+        client._handleNotification({
+          method: "thread/compacted",
+          params: { threadId: "thr_tel", turnId: "turn_old" },
+        });
+        return { thread: { id: "thr_tel", status: { type: "idle" } } };
+      }
+      if (method === "turn/start") {
+        client._handleNotification({
+          method: "turn/started",
+          params: { threadId: "thr_tel", turn: { id: "turn_new" } },
+        });
+        client._handleNotification({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thr_tel",
+            turnId: "turn_new",
+            tokenUsage: {
+              modelContextWindow: 200000,
+              last: { inputTokens: 40000, cachedInputTokens: 30000, outputTokens: 500, totalTokens: 40500 },
+              total: { inputTokens: 130000, cachedInputTokens: 30000, outputTokens: 5500, totalTokens: 135500 },
+            },
+          },
+        });
+        // Missing turnId while turn_new is active must still be rejected by exact lookup
+        client._handleNotification({
+          method: "thread/tokenUsage/updated",
+          params: {
+            threadId: "thr_tel",
+            tokenUsage: {
+              modelContextWindow: 200000,
+              last: { inputTokens: 1, cachedInputTokens: 1, totalTokens: 1 },
+            },
+          },
+        });
+        return { turn: { id: "turn_new" } };
+      }
+      throw new Error(method);
+    };
+
+    const bgRes = await executeTool(client, "codex_turn_send", {
+      mode: "resume",
+      threadId: "thr_tel",
+      prompt: "continue task",
+      waitTimeoutMs: 5,
+    });
+    assert.equal(bgRes.status, "running_in_background");
+    assert.equal(client.turns.has("thr_tel:turn_old"), false);
+    assert.equal(bgRes.tokenUsage.contextTokens, 40500);
+    assert.equal(bgRes.tokenUsage.contextUsageRatio, 0.2025);
+    assert.equal(bgRes.tokenUsage.lastCacheHitRate, 0.75);
+    assert.equal(bgRes.contextCompacted, false);
+
+    // Compaction started alone must NOT mark contextCompacted=true
+    client._handleNotification({
+      method: "item/started",
+      params: { threadId: "thr_tel", turnId: "turn_new", item: { type: "contextCompaction", id: "cmp_1" } },
+    });
+    const midPoll = await executeTool(client, "codex_turn_status", {
+      threadId: "thr_tel",
+      turnId: "turn_new",
+      waitTimeoutMs: 5,
+    });
+    assert.equal(midPoll.status, "running_in_background");
+    assert.equal(midPoll.contextCompacted, false);
+
+    // Second usage snapshot + completed compaction + turn completion
+    queueMicrotask(() => {
+      client._handleNotification({
+        method: "thread/tokenUsage/updated",
+        params: {
+          threadId: "thr_tel",
+          turnId: "turn_new",
+          tokenUsage: {
+            modelContextWindow: 200000,
+            last: { inputTokens: 50000, cachedInputTokens: 45000, outputTokens: 1000, totalTokens: 51000 },
+            total: { inputTokens: 180000, cachedInputTokens: 75000, outputTokens: 6500, totalTokens: 186500 },
+          },
+        },
+      });
+      client._handleNotification({
+        method: "item/completed",
+        params: { threadId: "thr_tel", turnId: "turn_new", item: { type: "contextCompaction", id: "cmp_1" } },
+      });
+      client._handleNotification({
+        method: "turn/completed",
+        params: { threadId: "thr_tel", turn: { id: "turn_new", status: "completed", items: [] } },
+      });
+    });
+
+    const finalRes = await executeTool(client, "codex_turn_status", {
+      threadId: "thr_tel",
+      turnId: "turn_new",
+      waitTimeoutMs: 500,
+    });
+    assert.equal(finalRes.status, "completed");
+    assert.equal(finalRes.tokenUsage.contextTokens, 51000);
+    assert.equal(finalRes.tokenUsage.contextUsageRatio, 0.255);
+    assert.equal(finalRes.tokenUsage.lastCacheHitRate, 0.9);
+    assert.equal(finalRes.tokenUsage.totalCacheHitRate, 0.4167);
+    assert.equal(finalRes.contextCompacted, true);
+    assert.equal(unsubscribedCount, 1);
+
+    // Post-terminal replay targeting completed turn_new must not mutate stored summary
+    client._handleNotification({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thr_tel",
+        turnId: "turn_new",
+        tokenUsage: {
+          modelContextWindow: 200000,
+          last: { inputTokens: 1, cachedInputTokens: 0, totalTokens: 1 },
+        },
+      },
+    });
+    assert.equal(client.turns.get("thr_tel:turn_new").latestTokenUsage.contextTokens, 51000);
+  }
+
+  // 3. Compaction started then interrupted stays false; completed then interrupted stays true;
+  //    legacy thread/compacted sets true; older server with no telemetry returns null / false
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.ensureConnected = async () => ({});
+    let seq = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: `thr_c_${++seq}` } };
+      if (method === "turn/start") return { turn: { id: `turn_c_${seq}` } };
+      throw new Error(method);
+    };
+
+    // (a) Started compaction then interrupted -> contextCompacted === false
+    const pAbort = client.runTurn({ prompt: "abort during compact", waitTimeoutMs: 500 });
+    await new Promise((r) => setTimeout(r, 10));
+    client._handleNotification({
+      method: "item/started",
+      params: { threadId: "thr_c_1", turnId: "turn_c_1", item: { type: "contextCompaction", id: "cmp_a" } },
+    });
+    client._handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thr_c_1",
+        turn: {
+          id: "turn_c_1",
+          status: "interrupted",
+          items: [{ type: "contextCompaction", id: "cmp_a" }],
+        },
+      },
+    });
+    const rAbort = await pAbort;
+    assert.equal(rAbort.status, "interrupted");
+    assert.equal(rAbort.contextCompacted, false);
+    assert.equal(rAbort.tokenUsage, null);
+
+    // (b) Completed compaction then interrupted later in same turn -> contextCompacted stays true
+    const pDoneThenAbort = client.runTurn({ prompt: "compact then abort", waitTimeoutMs: 500 });
+    await new Promise((r) => setTimeout(r, 10));
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "thr_c_2", turnId: "turn_c_2", item: { type: "contextCompaction", id: "cmp_b" } },
+    });
+    client._handleNotification({
+      method: "turn/completed",
+      params: { threadId: "thr_c_2", turn: { id: "turn_c_2", status: "interrupted", items: [] } },
+    });
+    const rDoneThenAbort = await pDoneThenAbort;
+    assert.equal(rDoneThenAbort.status, "interrupted");
+    assert.equal(rDoneThenAbort.contextCompacted, true);
+
+    // (c) Legacy thread/compacted notification -> contextCompacted === true
+    const pLegacy = client.runTurn({ prompt: "legacy compact", waitTimeoutMs: 500 });
+    await new Promise((r) => setTimeout(r, 10));
+    client._handleNotification({
+      method: "thread/compacted",
+      params: { threadId: "thr_c_3", turnId: "turn_c_3" },
+    });
+    client._handleNotification({
+      method: "turn/completed",
+      params: { threadId: "thr_c_3", turn: { id: "turn_c_3", status: "completed", items: [] } },
+    });
+    const rLegacy = await pLegacy;
+    assert.equal(rLegacy.status, "completed");
+    assert.equal(rLegacy.contextCompacted, true);
+
+    // (d) Terminal turn/completed carries completed contextCompaction item without prior item/completed
+    const pTerminalItem = client.runTurn({ prompt: "terminal compact item", waitTimeoutMs: 500 });
+    await new Promise((r) => setTimeout(r, 10));
+    client._handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thr_c_4",
+        turn: {
+          id: "turn_c_4",
+          status: "completed",
+          items: [{ type: "contextCompaction", id: "cmp_d" }],
+        },
+      },
+    });
+    const rTerminalItem = await pTerminalItem;
+    assert.equal(rTerminalItem.contextCompacted, true);
+
+    // (e) Older server with no telemetry or compaction
+    const pPlain = client.runTurn({ prompt: "plain", waitTimeoutMs: 500 });
+    await new Promise((r) => setTimeout(r, 10));
+    client._handleNotification({
+      method: "turn/completed",
+      params: { threadId: "thr_c_5", turn: { id: "turn_c_5", status: "completed", items: [] } },
+    });
+    const rPlain = await pPlain;
+    assert.equal(rPlain.tokenUsage, null);
+    assert.equal(rPlain.contextCompacted, false);
+  }
+
+  // 4. Strict compaction item & terminal-replay guardrails + awaiting_approval telemetry snapshot
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    let unsubscribedThreads = [];
+    client.ensureConnected = async () => ({});
+    client.safeUnsubscribe = async (tid) => {
+      unsubscribedThreads.push(tid);
+      client.subscribedThreads.delete(tid);
+    };
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "thr_strict" } };
+      if (method === "turn/start") return { turn: { id: "turn_live" } };
+      throw new Error(method);
+    };
+
+    const pLive = executeTool(client, "codex_turn_send", {
+      prompt: "guarded turn",
+      approvalHandling: "defer",
+      waitTimeoutMs: 500,
+    });
+    await new Promise((r) => setTimeout(r, 10));
+
+    // (a) Orphan contextCompaction item/started and item/completed with old turnId must not create trackers or block unsubscribe
+    client._handleNotification({
+      method: "item/started",
+      params: { threadId: "thr_strict", turnId: "turn_old", item: { type: "contextCompaction", id: "cmp_old1" } },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "thr_strict", turnId: "turn_old", item: { type: "contextCompaction", id: "cmp_old2" } },
+    });
+    assert.equal(client.turns.has("thr_strict:turn_old"), false);
+
+    // (b) Missing turnId on contextCompaction item/completed must not flip active turn
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "thr_strict", item: { type: "contextCompaction", id: "cmp_noid" } },
+    });
+    assert.equal(client.turns.get("thr_strict:turn_live").contextCompacted, false);
+
+    // (c) awaiting_approval returns latest tokenUsage snapshot observed so far
+    client._handleNotification({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thr_strict",
+        turnId: "turn_live",
+        tokenUsage: {
+          modelContextWindow: 200000,
+          last: { inputTokens: 60000, cachedInputTokens: 48000, outputTokens: 1000, totalTokens: 61000 },
+          total: { inputTokens: 60000, cachedInputTokens: 48000, outputTokens: 1000, totalTokens: 61000 },
+        },
+      },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 901,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_strict", turnId: "turn_live", itemId: "cmd_1", command: "npm test" },
+    });
+    const approvalRes = await pLive;
+    assert.equal(approvalRes.status, "awaiting_approval");
+    assert.equal(approvalRes.tokenUsage.contextUsageRatio, 0.305);
+    assert.equal(approvalRes.tokenUsage.lastCacheHitRate, 0.8);
+    assert.equal(approvalRes.contextCompacted, false);
+
+    // Clear pending approval so unsubscribe check works after completion
+    client.pendingApprovals.clear();
+
+    // (d) turn/completed missing turn.id must not flip active turn's compaction flag
+    client._handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thr_strict",
+        turn: { status: "completed", items: [{ type: "contextCompaction", id: "cmp_noturnid" }] },
+      },
+    });
+    assert.equal(client.turns.get("thr_strict:turn_live").contextCompacted, false);
+    assert.equal(unsubscribedThreads.includes("thr_strict"), true);
+
+    // (e) Late item/completed(contextCompaction) and duplicate turn/completed after terminal must not flip flag
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "thr_strict", turnId: "turn_live", item: { type: "contextCompaction", id: "cmp_late" } },
+    });
+    client._handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thr_strict",
+        turn: { id: "turn_live", status: "completed", items: [{ type: "contextCompaction", id: "cmp_dup" }] },
+      },
+    });
+    assert.equal(client.turns.get("thr_strict:turn_live").contextCompacted, false);
+  }
+
+  // 5. turn/completed with missing status does not confirm compaction, whereas early completed turn/completed before turn/start resolves does
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.ensureConnected = async () => ({});
+    let step = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: `thr_tc_${++step}` } };
+      if (method === "turn/start") {
+        if (step === 1) {
+          queueMicrotask(() => {
+            client._handleNotification({
+              method: "turn/completed",
+              params: {
+                threadId: "thr_tc_1",
+                turn: { id: "turn_tc_1", items: [{ type: "contextCompaction", id: "cmp_nostatus" }] },
+              },
+            });
+          });
+          return { turn: { id: "turn_tc_1" } };
+        }
+        // Step 2: valid turn/completed arrives synchronously before turn/start resolves
+        client._handleNotification({
+          method: "turn/completed",
+          params: {
+            threadId: "thr_tc_2",
+            turn: {
+              id: "turn_tc_2",
+              status: "completed",
+              items: [{ type: "contextCompaction", id: "cmp_early" }],
+            },
+          },
+        });
+        return { turn: { id: "turn_tc_2" } };
+      }
+      throw new Error(method);
+    };
+
+    const resMissingStatus = await client.runTurn({ prompt: "missing status", waitTimeoutMs: 500 });
+    assert.equal(resMissingStatus.status, "completed");
+    assert.equal(resMissingStatus.contextCompacted, false);
+
+    const resEarlyComplete = await client.runTurn({ prompt: "early complete", waitTimeoutMs: 500 });
+    assert.equal(resEarlyComplete.status, "completed");
+    assert.equal(resEarlyComplete.contextCompacted, true);
+  }
+
+  // 6. codex_thread_read surfaces contextCompacted across 'full' (including interrupted turn) and 'summary' views
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.request = async (method, params) => {
+      if (method === "thread/read") {
+        return { thread: { id: params.threadId, name: "Telemetry Thread" } };
+      }
+      if (method === "thread/turns/list") {
+        if (params.itemsView === "summary") {
+          return {
+            data: [
+              { id: "turn_3", status: "interrupted", items: [{ type: "agentMessage", text: "stopped" }] },
+              { id: "turn_2", status: "completed", items: [{ type: "agentMessage", text: "done" }] },
+              { id: "turn_1", status: "completed", items: [{ type: "agentMessage", text: "first" }] },
+            ],
+            nextCursor: null,
+          };
+        }
+        return {
+          data: [
+            {
+              id: "turn_3",
+              status: "interrupted",
+              items: [
+                { type: "contextCompaction", id: "cmp_int" },
+                { type: "agentMessage", text: "stopped" },
+              ],
+            },
+            { id: "turn_2", status: "completed", items: [{ type: "agentMessage", text: "done" }] },
+            {
+              id: "turn_1",
+              status: "completed",
+              items: [
+                { type: "contextCompaction", id: "cmp_hist" },
+                { type: "agentMessage", text: "first" },
+              ],
+            },
+          ],
+          nextCursor: null,
+        };
+      }
+      throw new Error(method);
+    };
+
+    const fullRead = await executeTool(client, "codex_thread_read", {
+      threadId: "thr_read",
+      itemsView: "full",
+    });
+    assert.equal(fullRead.turns[0].id, "turn_1");
+    assert.equal(fullRead.turns[0].contextCompacted, true);
+    assert.equal(fullRead.turns[1].id, "turn_2");
+    assert.equal(fullRead.turns[1].contextCompacted, false);
+    assert.equal(fullRead.turns[2].id, "turn_3");
+    assert.equal(fullRead.turns[2].status, "interrupted");
+    assert.equal(fullRead.turns[2].contextCompacted, true);
+
+    const summaryRead = await executeTool(client, "codex_thread_read", {
+      threadId: "thr_read",
+      itemsView: "summary",
+    });
+    assert.equal(summaryRead.turns[0].contextCompacted, false);
+    assert.equal(summaryRead.turns[1].contextCompacted, false);
+    assert.equal(summaryRead.turns[2].contextCompacted, false);
+  }
+});

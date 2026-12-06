@@ -68,8 +68,8 @@ Point any stdio MCP client to `scripts/codex-bridge-mcp`:
 | :--- | :--- |
 | `codex_capabilities` | Check `codex app-server` version, auth, `cua_repl` Computer Use readiness, loaded skills, MCP connectors, and Desktop sections. |
 | `codex_thread_list` | Browse active or archived `Codex.app` threads (filter by `cwd`, `searchTerm`, `sectionId`, `cursor`) without session locks. |
-| `codex_thread_read` | Read persisted turns, messages, commands, file changes, and MCP calls of any thread without locking it. |
-| `codex_turn_send` | Start a `"new"` thread, `"fork"` an open Desktop thread, or `"resume"` an idle thread (`sandbox`, `networkAccess`, `writableRoots`, `useComputerUse`, `approvalHandling`, 45s safe wait window). |
+| `codex_thread_read` | Read persisted turns, messages, commands, file changes, MCP calls, and observed `contextCompacted` flags of any thread without locking it. |
+| `codex_turn_send` | Start a `"new"` thread, `"fork"` an open Desktop thread, or `"resume"` an idle thread (`sandbox`, `networkAccess`, `writableRoots`, `useComputerUse`, `approvalHandling`, 45s safe wait window); returns `tokenUsage` (context window ratio & cache hit rates) and `contextCompacted`. |
 | `codex_turn_status` | Poll an active background turn (`status: "running_in_background"`) until completion or approval. |
 | `codex_pending_approvals` | Inspect queued command, file, permission, user-input, or MCP elicitation callbacks. |
 | `codex_approval_respond` | Send an explicit decision (`accept`, `acceptForSession`, `decline`, `cancel`) and continue waiting on the turn. |

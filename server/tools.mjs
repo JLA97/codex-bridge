@@ -28,6 +28,7 @@ function summarizeTurnItems(items = []) {
   const commands = [];
   const fileChanges = [];
   const mcpCalls = [];
+  let contextCompacted = false;
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     if (item.type === "userMessage") {
@@ -61,9 +62,11 @@ function summarizeTurnItems(items = []) {
         tool: item.tool,
         status: item.status,
       });
+    } else if (item.type === "contextCompaction") {
+      contextCompacted = true;
     }
   }
-  return { messages, commands, fileChanges, mcpCalls };
+  return { messages, commands, fileChanges, mcpCalls, contextCompacted };
 }
 
 export const TOOL_DEFINITIONS = [
@@ -148,7 +151,8 @@ export const TOOL_DEFINITIONS = [
         itemsView: {
           type: "string",
           enum: ["summary", "full"],
-          description: "Detail level for turn items (default 'full').",
+          description:
+            "Detail level for turn items (default 'full'). Note: each turn's `contextCompacted` reflects observed `contextCompaction` items in the returned payload (`'summary'` may omit them).",
         },
       },
       required: ["threadId"],
@@ -158,7 +162,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_turn_send",
     description:
-      "Send a task/turn to Codex via codex app-server. Supports creating a new thread ('new'), branching from persisted Codex Desktop history ('fork'), or continuing an idle thread ('resume'). Supports decoupled sandbox network access (`networkAccess`) and extra writable directories (`writableRoots`), macOS Computer Use (`useComputerUse: true`), and interactive approval forwarding (`approvalHandling: 'defer'`). Returns `running_in_background` after `waitTimeoutMs` (default 45000ms) with `threadId` and `turnId` for `codex_turn_status`.",
+      "Send a task/turn to Codex via codex app-server. Supports creating a new thread ('new', default), branching from persisted history ('fork'), or continuing an idle thread ('resume' — preferred for follow-ups on the same task to preserve context and prompt cache). Supports decoupled sandbox network access (`networkAccess`) and extra writable directories (`writableRoots`), macOS Computer Use (`useComputerUse: true`), and interactive approval forwarding (`approvalHandling: 'defer'`). Summaries include `tokenUsage` (context window ratio & cache hit rates when reported) and `contextCompacted`. Returns `running_in_background` after `waitTimeoutMs` (default 45000ms) with `threadId` and `turnId` for `codex_turn_status`.",
     inputSchema: {
       type: "object",
       properties: {

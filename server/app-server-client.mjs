@@ -383,6 +383,82 @@ function mapLegacyReviewDecision(decision) {
   }
 }
 
+function toNonNegativeNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function toPositiveNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function roundRatio(numerator, denominator) {
+  if (numerator === null || denominator === null || denominator <= 0) {
+    return null;
+  }
+  return Math.round((numerator / denominator) * 10_000) / 10_000;
+}
+
+function normalizeUsageBreakdown(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const inputTokens = toNonNegativeNumber(raw.inputTokens);
+  const cachedInputTokens = toNonNegativeNumber(raw.cachedInputTokens);
+  const cacheWriteInputTokens = toNonNegativeNumber(raw.cacheWriteInputTokens);
+  const outputTokens = toNonNegativeNumber(raw.outputTokens);
+  const reasoningOutputTokens = toNonNegativeNumber(raw.reasoningOutputTokens);
+  const totalTokens = toNonNegativeNumber(raw.totalTokens);
+  if (
+    inputTokens === null &&
+    cachedInputTokens === null &&
+    cacheWriteInputTokens === null &&
+    outputTokens === null &&
+    reasoningOutputTokens === null &&
+    totalTokens === null
+  ) {
+    return null;
+  }
+  return {
+    inputTokens,
+    cachedInputTokens,
+    cacheWriteInputTokens,
+    outputTokens,
+    reasoningOutputTokens,
+    totalTokens,
+  };
+}
+
+function computeCacheHitRate(breakdown) {
+  if (!breakdown) return null;
+  const { inputTokens, cachedInputTokens } = breakdown;
+  if (inputTokens === null || cachedInputTokens === null || inputTokens <= 0) {
+    return null;
+  }
+  if (cachedInputTokens > inputTokens) {
+    return null;
+  }
+  return roundRatio(cachedInputTokens, inputTokens);
+}
+
+export function normalizeThreadTokenUsage(raw) {
+  if (!raw || typeof raw !== "object") return null;
+  const last = normalizeUsageBreakdown(raw.last);
+  const total = normalizeUsageBreakdown(raw.total);
+  const contextWindow = toPositiveNumber(raw.modelContextWindow);
+  if (!last && !total && contextWindow === null) {
+    return null;
+  }
+  const contextTokens = last?.totalTokens ?? null;
+  const contextUsageRatio = roundRatio(contextTokens, contextWindow);
+  return {
+    contextWindow,
+    contextTokens,
+    contextUsageRatio,
+    lastCacheHitRate: computeCacheHitRate(last),
+    totalCacheHitRate: computeCacheHitRate(total),
+    last,
+    total,
+  };
+}
+
 class TurnTracker {
   constructor({ threadId, turnId, approvalHandling = "defer" }) {
     this.threadId = threadId;
@@ -407,8 +483,21 @@ class TurnTracker {
     this.autoApprovedEvents = [];
     this.warnings = [];
     this.errors = [];
+    this.latestTokenUsage = null;
+    this.contextCompacted = false;
 
     this.waiters = new Set();
+  }
+
+  recordTokenUsage(rawTokenUsage) {
+    const normalized = normalizeThreadTokenUsage(rawTokenUsage);
+    if (normalized) {
+      this.latestTokenUsage = normalized;
+    }
+  }
+
+  recordContextCompaction() {
+    this.contextCompacted = true;
   }
 
   recordMessageDelta(itemId, delta) {
@@ -419,7 +508,7 @@ class TurnTracker {
     this.deltasByItemId.set(itemId, (this.deltasByItemId.get(itemId) || "") + delta);
   }
 
-  recordItem(item) {
+  recordItem(item, { completed = false } = {}) {
     if (!item || typeof item !== "object") return;
     switch (item.type) {
       case "agentMessage": {
@@ -477,6 +566,12 @@ class TurnTracker {
           error: item.error ?? null,
           resultPreview: item.result ? truncateText(JSON.stringify(item.result), 1200) : null,
         });
+        break;
+      }
+      case "contextCompaction": {
+        if (completed) {
+          this.recordContextCompaction();
+        }
         break;
       }
       default:
@@ -539,6 +634,8 @@ class TurnTracker {
       warnings: this.warnings,
       errors: this.errors,
       durationMs: this.durationMs,
+      tokenUsage: this.latestTokenUsage,
+      contextCompacted: this.contextCompacted,
     };
   }
 }
@@ -919,6 +1016,17 @@ export class CodexAppServerClient {
     return null;
   }
 
+  _findActiveExactTracker(threadId, turnId) {
+    if (typeof threadId !== "string" || !threadId || typeof turnId !== "string" || !turnId) {
+      return null;
+    }
+    const tracker = this.turns.get(`${threadId}:${turnId}`) || null;
+    if (!tracker || tracker.isTerminal()) {
+      return null;
+    }
+    return tracker;
+  }
+
   _hasActiveTurnForThread(threadId) {
     for (const tracker of this.turns.values()) {
       if (tracker.threadId === threadId && !tracker.isTerminal()) {
@@ -988,11 +1096,34 @@ export class CodexAppServerClient {
       }
       case "item/started":
       case "item/completed": {
+        if (p.item?.type === "contextCompaction") {
+          if (msg.method === "item/completed") {
+            const tracker = this._findActiveExactTracker(p.threadId, p.turnId);
+            if (tracker) {
+              tracker.recordContextCompaction();
+            }
+          }
+          break;
+        }
         const tracker =
           this._findExistingTracker(p.threadId, p.turnId) ||
           this._getOrCreateTracker(p.threadId, p.turnId);
         if (tracker && p.item) {
-          tracker.recordItem(p.item);
+          tracker.recordItem(p.item, { completed: msg.method === "item/completed" });
+        }
+        break;
+      }
+      case "thread/tokenUsage/updated": {
+        const tracker = this._findActiveExactTracker(p.threadId, p.turnId);
+        if (tracker && p.tokenUsage) {
+          tracker.recordTokenUsage(p.tokenUsage);
+        }
+        break;
+      }
+      case "thread/compacted": {
+        const tracker = this._findActiveExactTracker(p.threadId, p.turnId);
+        if (tracker) {
+          tracker.recordContextCompaction();
         }
         break;
       }
@@ -1072,9 +1203,17 @@ export class CodexAppServerClient {
           this._findExistingTracker(p.threadId, turn.id) ||
           this._getOrCreateTracker(p.threadId, turn.id);
         if (tracker) {
+          const wasAlreadyTerminal = tracker.isTerminal();
+          const hasExactTurnIds =
+            typeof p.threadId === "string" &&
+            p.threadId.length > 0 &&
+            typeof turn.id === "string" &&
+            turn.id.length > 0;
+          const allowCompactionCompletion =
+            !wasAlreadyTerminal && hasExactTurnIds && turn.status === "completed";
           if (Array.isArray(turn.items)) {
             for (const item of turn.items) {
-              tracker.recordItem(item);
+              tracker.recordItem(item, { completed: allowCompactionCompletion });
             }
           }
           tracker.markTerminal(
