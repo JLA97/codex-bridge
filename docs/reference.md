@@ -1,0 +1,136 @@
+# Codex App Bridge reference
+
+[English](../README.md) · [简体中文](../README.zh-CN.md) · [Collaboration skill](../skills/codex-collab/SKILL.md)
+
+Codex App Bridge connects Google Antigravity and other MCP hosts to the local `codex app-server` over JSON-RPC 2.0. It runs on macOS and Unix with Node.js 20+ and Codex CLI 0.170 or later. The bridge has no external npm dependencies.
+
+## Install in Antigravity
+
+Install from GitHub or choose a local checkout.
+
+```bash
+# From GitHub
+agy plugin install https://github.com/JLA97/codex-bridge
+
+# Or from a local directory
+agy plugin install /path/to/codex-bridge
+```
+
+Run `agy plugin list` to check that `codex-bridge` is enabled. The plugin includes the `codex-bridge_app-server` MCP server, [collaboration rules](../rules/AGENTS.md), the [codex-collab skill](../skills/codex-collab/SKILL.md) and the [codex-delegate agent](../agents/codex-delegate.md) for background tasks.
+
+## Other MCP hosts
+
+For Claude Code, Cursor or another stdio MCP client, point the client at the launcher in your checkout.
+
+```json
+{
+  "mcpServers": {
+    "codex-bridge": {
+      "command": "/bin/sh",
+      "args": ["/absolute/path/to/codex-bridge/scripts/codex-bridge-mcp", "--mcp"]
+    }
+  }
+}
+```
+
+## Working with Codex Desktop
+
+- Read saved conversations with `codex_thread_list` and `codex_thread_read`. They read persisted history without resuming a thread or taking it away from an open desktop window. In-flight messages may still be missing from the saved history.
+- Use `codex_turn_send` with `mode: "fork"` to continue from an open conversation in a new thread. Use `mode: "resume"` for an idle thread. The bridge unsubscribes once turns and approvals finish.
+- Forks and resumed threads inherit sandbox and reviewer settings. When reopening a saved thread, pass custom `writableRoots` and `networkAccess` again if the task depends on them.
+- Check `codex_capabilities` for available connectors and macOS Computer Use. A turn with `useComputerUse: true` checks for an active `cua_repl` tool or the legacy `computer-use` skill before starting.
+- For interactive approvals, use the persistent MCP server. When a turn returns `awaiting_approval`, show the operation or question to the user and relay their decision with `codex_approval_respond`.
+
+## MCP tools
+
+| Tool | Purpose |
+| :--- | :--- |
+| `codex_capabilities` | Check `codex app-server` version, auth, `cua_repl` Computer Use readiness, loaded skills, MCP connectors, and Desktop sections. |
+| `codex_thread_list` | Browse active or archived `Codex.app` threads (filter by `cwd`, `searchTerm`, `sectionId`, `cursor`) without session locks. |
+| `codex_thread_read` | Read persisted turns, messages, commands, file changes, MCP calls, and observed `contextCompacted` flags of any thread without locking it. |
+| `codex_turn_send` | Start a `"new"` thread, `"fork"` an open Desktop thread, or `"resume"` an idle thread (`sandbox`, `networkAccess`, `writableRoots`, `useComputerUse`, `approvalHandling`, 45s wait window). Returns `tokenUsage` (context window ratio & cache hit rates) and `contextCompacted`. |
+| `codex_turn_status` | Poll an active background turn (`status: "running_in_background"`) until completion or approval. |
+| `codex_pending_approvals` | Inspect queued command, file, permission, user-input, or MCP elicitation callbacks. |
+| `codex_approval_respond` | Send an explicit decision (`accept`, `acceptForSession`, `decline`, `cancel`) and continue waiting on the turn. |
+| `codex_turn_interrupt` | Cancel a running Codex turn, await its terminal event, and release the thread subscription. |
+| `codex_review_start` | Run Codex's native code reviewer (`review/start`) on uncommitted changes, branches, commits, or custom instructions. |
+| `codex_thread_organize` | Rename threads, move threads across `Codex.app` sidebar sections, or archive/unarchive threads. |
+
+## Sandbox examples
+
+Give a read-only investigation network access so a command can reach the service.
+
+```json
+{
+  "prompt": "Check the health endpoint and summarize any anomalies",
+  "cwd": "/abs/path/to/repo",
+  "sandbox": "read-only",
+  "networkAccess": true,
+  "approvalPolicy": "never",
+  "approvalHandling": "decline"
+}
+```
+
+If a diagnostic CLI needs to update its cache, use `workspace-write` and pass the absolute cache path in `writableRoots`. Extra roots are merged and deduplicated. The workspace itself also remains writable.
+
+```json
+{
+  "prompt": "Run the internal status CLI and inspect the output",
+  "cwd": "/abs/path/to/repo",
+  "sandbox": "workspace-write",
+  "networkAccess": true,
+  "writableRoots": ["/Users/me/.cache/internal-cli"],
+  "approvalPolicy": "never",
+  "approvalHandling": "decline"
+}
+```
+
+You can pass the same JSON payload to `node server/index.mjs call codex_turn_send '<json>'`. For one-shot calls, set an explicit `approvalHandling` value such as `"decline"`. Use the persistent MCP server for `"defer"`.
+
+## Repository Layout
+
+```text
+codex-bridge/
+├── plugin.json                  # Antigravity plugin manifest
+├── mcp_config.json              # Antigravity stdio MCP server definition
+├── scripts/
+│   ├── codex-bridge-mcp         # Portable POSIX Node launcher
+│   ├── self-test.mjs            # Zero-dependency offline unit test suite (node --test)
+│   └── e2e-sandbox-test.mjs     # Opt-in live E2E sandbox/network verification against codex app-server
+├── server/
+│   ├── app-server-client.mjs    # Stateful JSON-RPC 2.0 client & approval/turn state machine
+│   ├── tools.mjs                # Tool schemas, input validation & handlers
+│   └── index.mjs                # MCP stdio server + stateless one-shot CLI
+├── rules/
+│   └── AGENTS.md                # Always-on triggers for proactive collaboration offers
+├── skills/
+│   └── codex-collab/SKILL.md    # Collaboration workflow & triage instructions
+├── agents/
+│   └── codex-delegate.md        # Context-isolating coordinator subagent
+└── assets/
+    └── logo.svg                 # Plugin icon
+```
+
+## Local development and verification
+
+On macOS, you can link a development checkout into the plugin directory to pick up local edits. Run the following from the repository root if the destination is unused.
+
+```sh
+mkdir -p "$HOME/.gemini/config/plugins"
+ln -s "$PWD" "$HOME/.gemini/config/plugins/codex-bridge"
+```
+
+Run the offline tests and the plugin validator from the repository root.
+
+```sh
+node --test scripts/self-test.mjs
+agy plugin validate --strict .
+```
+
+The optional live sandbox test uses your signed-in Codex account and requires network access.
+
+```sh
+CODEX_BRIDGE_E2E=1 node --test scripts/e2e-sandbox-test.mjs
+```
+
+The bridge uses the [Codex App Server](https://github.com/openai/codex) protocol and the [Google Antigravity plugin system](https://antigravity.google/docs/plugins).
