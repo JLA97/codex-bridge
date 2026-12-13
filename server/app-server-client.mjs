@@ -5,7 +5,67 @@ import readline from "node:readline";
 
 const MAX_RETAINED_TERMINAL_TURNS = 50;
 const TERMINAL_TURN_TTL_MS = 30 * 60 * 1000;
-const DEFAULT_WAIT_TIMEOUT_MS = 45_000;
+export const MAX_WAIT_TIMEOUT_MS = 120_000;
+export const BUILTIN_DEFAULT_WAIT_TIMEOUT_MS = MAX_WAIT_TIMEOUT_MS;
+export const WAIT_TIMEOUT_ENV_VAR = "CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS";
+export const WAIT_TIMEOUT_LIMITS = Object.freeze({
+  codex_turn_send: Object.freeze({ min: 1_000, max: MAX_WAIT_TIMEOUT_MS }),
+  codex_turn_status: Object.freeze({ min: 500, max: MAX_WAIT_TIMEOUT_MS }),
+  codex_approval_respond: Object.freeze({ min: 0, max: MAX_WAIT_TIMEOUT_MS }),
+  codex_review_start: Object.freeze({ min: 1_000, max: MAX_WAIT_TIMEOUT_MS }),
+});
+
+export function parseDefaultWaitTimeoutEnv(env = process.env, { warn = null } = {}) {
+  const raw = env?.[WAIT_TIMEOUT_ENV_VAR];
+  if (raw === undefined) {
+    return { value: BUILTIN_DEFAULT_WAIT_TIMEOUT_MS, warning: null };
+  }
+  const trimmed = typeof raw === "string" ? raw.trim() : "";
+  if (!/^\d+$/.test(trimmed)) {
+    const warning = `Invalid ${WAIT_TIMEOUT_ENV_VAR}=${JSON.stringify(raw)}; expected a non-negative integer in ms (max ${MAX_WAIT_TIMEOUT_MS}). Falling back to ${BUILTIN_DEFAULT_WAIT_TIMEOUT_MS}ms.`;
+    warn?.(warning);
+    return { value: BUILTIN_DEFAULT_WAIT_TIMEOUT_MS, warning };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) {
+    const warning = `Invalid ${WAIT_TIMEOUT_ENV_VAR}=${JSON.stringify(raw)}; exceeds safe integer range. Falling back to ${BUILTIN_DEFAULT_WAIT_TIMEOUT_MS}ms.`;
+    warn?.(warning);
+    return { value: BUILTIN_DEFAULT_WAIT_TIMEOUT_MS, warning };
+  }
+  return { value: Math.min(parsed, MAX_WAIT_TIMEOUT_MS), warning: null };
+}
+
+export function resolveDefaultWaitTimeoutMs(toolName, env = process.env, { warn = null } = {}) {
+  const limits = WAIT_TIMEOUT_LIMITS[toolName];
+  if (!limits) {
+    throw new Error(`Unknown waitTimeoutMs tool '${toolName}'.`);
+  }
+  const { value } = parseDefaultWaitTimeoutEnv(env, { warn });
+  return Math.max(limits.min, Math.min(value, limits.max));
+}
+
+const STARTUP_WAIT_TIMEOUT = parseDefaultWaitTimeoutEnv(process.env, {
+  warn: (msg) => console.error(`[codex-bridge] ${msg}`),
+});
+export const DEFAULT_WAIT_TIMEOUT_MS = STARTUP_WAIT_TIMEOUT.value;
+export const DEFAULT_WAIT_TIMEOUTS = Object.freeze({
+  codex_turn_send: Math.max(
+    WAIT_TIMEOUT_LIMITS.codex_turn_send.min,
+    Math.min(DEFAULT_WAIT_TIMEOUT_MS, WAIT_TIMEOUT_LIMITS.codex_turn_send.max)
+  ),
+  codex_turn_status: Math.max(
+    WAIT_TIMEOUT_LIMITS.codex_turn_status.min,
+    Math.min(DEFAULT_WAIT_TIMEOUT_MS, WAIT_TIMEOUT_LIMITS.codex_turn_status.max)
+  ),
+  codex_approval_respond: Math.max(
+    WAIT_TIMEOUT_LIMITS.codex_approval_respond.min,
+    Math.min(DEFAULT_WAIT_TIMEOUT_MS, WAIT_TIMEOUT_LIMITS.codex_approval_respond.max)
+  ),
+  codex_review_start: Math.max(
+    WAIT_TIMEOUT_LIMITS.codex_review_start.min,
+    Math.min(DEFAULT_WAIT_TIMEOUT_MS, WAIT_TIMEOUT_LIMITS.codex_review_start.max)
+  ),
+});
 
 const VALID_DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
 const HUMAN_COMMAND_DECISIONS = new Set(["accept", "decline", "cancel"]);
@@ -358,6 +418,14 @@ function truncateText(text, maxChars = 2500) {
   return `${text.slice(0, maxChars)}\n... [truncated ${omitted} chars]`;
 }
 
+function truncateToBudget(text, maxChars = 500) {
+  const str = typeof text === "string" ? text : String(text ?? "");
+  if (str.length <= maxChars) return str;
+  const suffix = "... [truncated]";
+  if (maxChars <= suffix.length) return str.slice(0, maxChars);
+  return `${str.slice(0, maxChars - suffix.length)}${suffix}`;
+}
+
 function compactJson(val, maxChars = 1200) {
   if (val === undefined || val === null) return null;
   try {
@@ -477,6 +545,7 @@ class TurnTracker {
     this.status = "running"; // running | completed | failed | interrupted
     this.turnError = null;
     this.durationMs = null;
+    this.startedAtWallMs = Date.now();
     this.completedAtWallMs = null;
 
     this.deltasByItemId = new Map();
@@ -674,6 +743,25 @@ class TurnTracker {
       contextCompacted: this.contextCompacted,
     };
   }
+
+  toBackgroundSummary() {
+    return {
+      threadId: this.threadId,
+      turnId: this.turnId,
+      status: "running_in_background",
+      elapsedMs: Math.max(0, Date.now() - this.startedAtWallMs),
+      progress: {
+        commandCount: this.commandsById.size,
+        fileChangeCount: this.fileChangesById.size,
+        mcpToolCallCount: this.mcpCallsById.size,
+        assistantChars: this.getAssistantText().length,
+      },
+      pendingApprovals: [],
+      warnings: this.warnings.slice(-3).map((w) => truncateToBudget(w, 500)),
+      tokenUsage: this.latestTokenUsage,
+      contextCompacted: this.contextCompacted,
+    };
+  }
 }
 
 export class CodexAppServerClient {
@@ -682,6 +770,7 @@ export class CodexAppServerClient {
     this.extraArgs = options.extraArgs || [];
     this.extraEnv = options.extraEnv || {};
     this.idleShutdownMs = options.idleShutdownMs ?? 90_000;
+    this.compactBackgroundSummary = options.compactBackgroundSummary ?? true;
 
     // Active connection state (scoped per spawned child via activeConn)
     this.activeConn = null;
@@ -853,7 +942,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "antigravity-codex-bridge",
             title: "Antigravity Codex Bridge",
-            version: "0.2.1",
+            version: "0.2.2",
           },
           capabilities: {
             experimentalApi: true,
@@ -1509,14 +1598,22 @@ export class CodexAppServerClient {
     });
 
     const approvalsNow = this._getPendingApprovalsForScope(tracker.threadId, tracker.turnId);
-    const summary = tracker.toSummary(approvalsNow);
     if (!tracker.isTerminal() && approvalsNow.length === 0) {
-      summary.status = "running_in_background";
+      if (this.compactBackgroundSummary) {
+        return tracker.toBackgroundSummary();
+      }
+      const full = tracker.toSummary(approvalsNow);
+      full.status = "running_in_background";
+      return full;
     }
-    return summary;
+    return tracker.toSummary(approvalsNow);
   }
 
-  async getTurnStatus(threadId, turnId, waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS) {
+  async getTurnStatus(
+    threadId,
+    turnId,
+    waitTimeoutMs = DEFAULT_WAIT_TIMEOUTS.codex_turn_status
+  ) {
     if (!threadId || !turnId) {
       throw new Error("Both threadId and turnId are required.");
     }
@@ -1630,7 +1727,7 @@ export class CodexAppServerClient {
       skills = [],
       images = [],
       ephemeral = false,
-      waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+      waitTimeoutMs = DEFAULT_WAIT_TIMEOUTS.codex_turn_send,
     } = options;
 
     if (typeof prompt !== "string" || !prompt.trim()) {
@@ -1933,7 +2030,7 @@ export class CodexAppServerClient {
     sha,
     instructions,
     ephemeral = false,
-    waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+    waitTimeoutMs = DEFAULT_WAIT_TIMEOUTS.codex_review_start,
   }) {
     await this.ensureConnected();
     const threadInfo = await this.request("thread/start", {
@@ -2000,6 +2097,12 @@ export class CodexAppServerClient {
         }
       }
       const summary = await this._waitOnExistingTracker(tracker, waitTimeoutMs);
+      if (summary.status === "running_in_background" && this.compactBackgroundSummary) {
+        return {
+          reviewThreadId,
+          ...summary,
+        };
+      }
       return {
         reviewThreadId,
         target,
@@ -2020,7 +2123,7 @@ export class CodexAppServerClient {
     permissions = null,
     content = null,
     answers = null,
-    waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS,
+    waitTimeoutMs = DEFAULT_WAIT_TIMEOUTS.codex_approval_respond,
   }) {
     if (!approvalId || typeof approvalId !== "string") {
       throw new Error("Non-empty 'approvalId' string is required.");

@@ -1011,7 +1011,7 @@ test("codex_turn_send runTurn sandboxPolicy wiring, pre-flight fail-fast, and un
       title: "slow rename",
       prompt: "needs network blocked",
       networkAccess: false,
-      waitTimeoutMs: 5,
+      waitTimeoutMs: 1000,
     });
     await titleEntered;
 
@@ -1020,7 +1020,7 @@ test("codex_turn_send runTurn sandboxPolicy wiring, pre-flight fail-fast, and un
       threadId: "thr_race",
       prompt: "starts first",
       approvalHandling: "accept_for_session",
-      waitTimeoutMs: 5,
+      waitTimeoutMs: 1000,
     });
     assert.equal(resB.status, "running_in_background");
 
@@ -1070,7 +1070,7 @@ test("codex_turn_send runTurn sandboxPolicy wiring, pre-flight fail-fast, and un
       threadId: "thr_owner",
       prompt: "primary turn",
       approvalHandling: "decline",
-      waitTimeoutMs: 500,
+      waitTimeoutMs: 1000,
     });
     await turnStartEntered;
 
@@ -1309,7 +1309,7 @@ test("tokenUsage normalization, strict active telemetry routing, compaction sema
       mode: "resume",
       threadId: "thr_tel",
       prompt: "continue task",
-      waitTimeoutMs: 5,
+      waitTimeoutMs: 1000,
     });
     assert.equal(bgRes.status, "running_in_background");
     assert.equal(client.turns.has("thr_tel:turn_old"), false);
@@ -1326,7 +1326,7 @@ test("tokenUsage normalization, strict active telemetry routing, compaction sema
     const midPoll = await executeTool(client, "codex_turn_status", {
       threadId: "thr_tel",
       turnId: "turn_new",
-      waitTimeoutMs: 5,
+      waitTimeoutMs: 500,
     });
     assert.equal(midPoll.status, "running_in_background");
     assert.equal(midPoll.contextCompacted, false);
@@ -1496,7 +1496,7 @@ test("tokenUsage normalization, strict active telemetry routing, compaction sema
     const pLive = executeTool(client, "codex_turn_send", {
       prompt: "guarded turn",
       approvalHandling: "defer",
-      waitTimeoutMs: 500,
+      waitTimeoutMs: 1000,
     });
     await new Promise((r) => setTimeout(r, 10));
 
@@ -1941,5 +1941,434 @@ test("runReview reconciles orphan turn/started IDs, supports exitedReviewMode fa
       client.turns.get("thr_overlap:turn_real_pending").getAssistantText(),
       "Captured real output"
     );
+  }
+});
+
+test("default waitTimeoutMs single source, env override bounds, argument validation, and compact running_in_background payload", async () => {
+  const {
+    BUILTIN_DEFAULT_WAIT_TIMEOUT_MS,
+    CodexAppServerClient,
+    DEFAULT_WAIT_TIMEOUTS,
+    MAX_WAIT_TIMEOUT_MS,
+    WAIT_TIMEOUT_ENV_VAR,
+    WAIT_TIMEOUT_LIMITS,
+    parseDefaultWaitTimeoutEnv,
+    resolveDefaultWaitTimeoutMs,
+  } = await import(pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href);
+  const { TOOL_DEFINITIONS, executeTool, validateToolArgs } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+  );
+
+  // 1. Default single source (120_000) aligns across constants and schema definitions
+  assert.equal(MAX_WAIT_TIMEOUT_MS, 120_000);
+  assert.equal(BUILTIN_DEFAULT_WAIT_TIMEOUT_MS, 120_000);
+  for (const toolName of [
+    "codex_turn_send",
+    "codex_turn_status",
+    "codex_approval_respond",
+    "codex_review_start",
+  ]) {
+    const def = TOOL_DEFINITIONS.find((t) => t.name === toolName);
+    assert.ok(def, `Missing definition for ${toolName}`);
+    const prop = def.inputSchema.properties.waitTimeoutMs;
+    assert.equal(prop.minimum, WAIT_TIMEOUT_LIMITS[toolName].min);
+    assert.equal(prop.maximum, WAIT_TIMEOUT_LIMITS[toolName].max);
+    assert.equal(prop.default, DEFAULT_WAIT_TIMEOUTS[toolName]);
+  }
+
+  // 2. Env var parsing & per-tool floor/ceiling clamping matrix
+  const matrix = [
+    { raw: undefined, expected: [120_000, 120_000, 120_000, 120_000], warn: false },
+    { raw: " 000500 ", expected: [1_000, 500, 500, 1_000], warn: false },
+    { raw: "0", expected: [1_000, 500, 0, 1_000], warn: false },
+    { raw: "499", expected: [1_000, 500, 499, 1_000], warn: false },
+    { raw: "500", expected: [1_000, 500, 500, 1_000], warn: false },
+    { raw: "999", expected: [1_000, 999, 999, 1_000], warn: false },
+    { raw: "1000", expected: [1_000, 1_000, 1_000, 1_000], warn: false },
+    { raw: "120000", expected: [120_000, 120_000, 120_000, 120_000], warn: false },
+    { raw: "120001", expected: [120_000, 120_000, 120_000, 120_000], warn: false },
+  ];
+  const toolOrder = [
+    "codex_turn_send",
+    "codex_turn_status",
+    "codex_approval_respond",
+    "codex_review_start",
+  ];
+  for (const row of matrix) {
+    const env = row.raw === undefined ? {} : { [WAIT_TIMEOUT_ENV_VAR]: row.raw };
+    const warnings = [];
+    const parsed = parseDefaultWaitTimeoutEnv(env, { warn: (w) => warnings.push(w) });
+    assert.equal(warnings.length, row.warn ? 1 : 0);
+    assert.equal(parsed.warning, null);
+    assert.deepEqual(
+      toolOrder.map((t) => resolveDefaultWaitTimeoutMs(t, env)),
+      row.expected,
+      `Mismatch for raw=${JSON.stringify(row.raw)}`
+    );
+  }
+
+  for (const bad of ["", "   ", "-1", "+1", "1.5", "1e3", "0x10", "junk", "9007199254740992"]) {
+    const warnings = [];
+    const parsed = parseDefaultWaitTimeoutEnv(
+      { [WAIT_TIMEOUT_ENV_VAR]: bad },
+      { warn: (w) => warnings.push(w) }
+    );
+    assert.equal(parsed.value, 120_000, `Expected fallback for ${JSON.stringify(bad)}`);
+    assert.equal(warnings.length, 1, `Expected 1 warning for ${JSON.stringify(bad)}`);
+    assert.ok(parsed.warning, `Expected warning string for ${JSON.stringify(bad)}`);
+  }
+
+  // 3. Fresh subprocess startup respects CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS and keeps stdout clean JSON on invalid env
+  const runToolsSubprocess = (envOverrides) =>
+    new Promise((resolve, reject) => {
+      const env = { ...process.env };
+      delete env[WAIT_TIMEOUT_ENV_VAR];
+      Object.assign(env, envOverrides);
+      const child = spawn(process.execPath, [path.join(PLUGIN_DIR, "server", "index.mjs"), "tools"], {
+        stdio: ["ignore", "pipe", "pipe"],
+        env,
+      });
+      let out = "";
+      let err = "";
+      child.stdout.on("data", (d) => (out += d.toString("utf8")));
+      child.stderr.on("data", (d) => (err += d.toString("utf8")));
+      child.on("error", reject);
+      child.on("exit", (code) => resolve({ code, out, err }));
+    });
+
+  {
+    const res = await runToolsSubprocess({ [WAIT_TIMEOUT_ENV_VAR]: "30000" });
+    assert.equal(res.code, 0, res.err);
+    assert.equal(res.err.trim(), "");
+    const defs = JSON.parse(res.out);
+    for (const toolName of toolOrder) {
+      const def = defs.find((t) => t.name === toolName);
+      assert.equal(def.inputSchema.properties.waitTimeoutMs.default, 30_000);
+    }
+  }
+  {
+    const res = await runToolsSubprocess({ [WAIT_TIMEOUT_ENV_VAR]: "0" });
+    assert.equal(res.code, 0, res.err);
+    assert.equal(res.err.trim(), "");
+    const defs = JSON.parse(res.out);
+    assert.deepEqual(
+      toolOrder.map((t) => defs.find((d) => d.name === t).inputSchema.properties.waitTimeoutMs.default),
+      [1_000, 500, 0, 1_000]
+    );
+  }
+  {
+    const res = await runToolsSubprocess({ [WAIT_TIMEOUT_ENV_VAR]: "not-a-number" });
+    assert.equal(res.code, 0);
+    assert.match(res.err, /Invalid CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS/);
+    assert.equal(res.err.trim().split("\n").length, 1);
+    const defs = JSON.parse(res.out);
+    for (const toolName of toolOrder) {
+      const def = defs.find((t) => t.name === toolName);
+      assert.equal(def.inputSchema.properties.waitTimeoutMs.default, 120_000);
+    }
+  }
+
+  // 4. Explicit waitTimeoutMs bounds validation before dispatch (including approval safety)
+  const validPayloads = {
+    codex_turn_send: { prompt: "hi" },
+    codex_turn_status: { threadId: "t1", turnId: "u1" },
+    codex_approval_respond: { approvalId: "apr_1", decision: "accept" },
+    codex_review_start: { cwd: "/tmp" },
+  };
+  for (const toolName of toolOrder) {
+    const { min, max } = WAIT_TIMEOUT_LIMITS[toolName];
+    validateToolArgs(toolName, { ...validPayloads[toolName], waitTimeoutMs: min });
+    validateToolArgs(toolName, { ...validPayloads[toolName], waitTimeoutMs: max });
+    for (const badVal of [min - 1, max + 1, null, "1000", 1000.5, Number.NaN]) {
+      assert.throws(
+        () => validateToolArgs(toolName, { ...validPayloads[toolName], waitTimeoutMs: badVal }),
+        /Invalid value.*waitTimeoutMs/,
+        `${toolName} should reject waitTimeoutMs=${String(badVal)}`
+      );
+    }
+  }
+
+  // Omitted waitTimeoutMs on codex_turn_status forwards undefined (no hardcoded 45_000) and invalid approval wait does not consume approval
+  {
+    let seenStatusTimeout = "unset";
+    let approvalCalled = false;
+    const mockClient = {
+      getTurnStatus: async (_tid, _uid, wt) => {
+        seenStatusTimeout = wt;
+        return { status: "running_in_background" };
+      },
+      respondToApproval: async () => {
+        approvalCalled = true;
+        return { resolved: true };
+      },
+    };
+    await executeTool(mockClient, "codex_turn_status", { threadId: "t1", turnId: "u1" });
+    assert.equal(seenStatusTimeout, undefined);
+    await assert.rejects(
+      executeTool(mockClient, "codex_approval_respond", {
+        approvalId: "apr_1",
+        decision: "accept",
+        waitTimeoutMs: -1,
+      }),
+      /Invalid value.*waitTimeoutMs/
+    );
+    assert.equal(approvalCalled, false);
+  }
+
+  // 5. Compact running_in_background payload vs full terminal & awaiting_approval payloads
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.ensureConnected = async () => ({ codexBin: "mock" });
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    const writtenRpc = [];
+    client._writeJsonOnConn = (_conn, payload) => writtenRpc.push(payload);
+    client.request = async (method, params) => {
+      if (method === "thread/start") {
+        return {
+          thread: { id: "thr_compact_1", status: { type: "idle" } },
+          sandbox: { type: "readOnly", networkAccess: false },
+          model: "gpt-mock",
+          cwd: params.cwd,
+        };
+      }
+      if (method === "turn/start") {
+        return { turn: { id: "turn_compact_1" } };
+      }
+      if (method === "review/start") {
+        return { reviewThreadId: "thr_compact_rev", turn: { id: "turn_compact_rev" } };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    };
+
+    const sendBg = await client.runTurn({
+      prompt: "long task",
+      cwd: "/tmp/repo",
+      waitTimeoutMs: 5,
+    });
+    assert.equal(sendBg.status, "running_in_background");
+    assert.equal(sendBg.threadId, "thr_compact_1");
+    assert.equal(sendBg.turnId, "turn_compact_1");
+    assert.equal(sendBg.mode, "new");
+    assert.equal(typeof sendBg.elapsedMs, "number");
+    assert.deepEqual(sendBg.progress, {
+      commandCount: 0,
+      fileChangeCount: 0,
+      mcpToolCallCount: 0,
+      assistantChars: 0,
+    });
+    assert.equal("assistantResponse" in sendBg, false);
+    assert.equal("commands" in sendBg, false);
+    assert.equal("fileChanges" in sendBg, false);
+    assert.equal("diffPreview" in sendBg, false);
+    assert.equal("mcpToolCalls" in sendBg, false);
+    assert.equal("plan" in sendBg, false);
+
+    // Seed heavy intermediate evidence into the active turn
+    const bulkyOutput = "X".repeat(2000);
+    for (let i = 0; i < 10; i++) {
+      client._handleNotification({
+        method: "item/completed",
+        params: {
+          threadId: "thr_compact_1",
+          turnId: "turn_compact_1",
+          item: {
+            type: "commandExecution",
+            id: `cmd_${i}`,
+            command: `cmd ${i}`,
+            cwd: "/tmp/repo",
+            status: "completed",
+            exitCode: 0,
+            aggregatedOutput: bulkyOutput,
+          },
+        },
+      });
+    }
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_compact_1",
+        turnId: "turn_compact_1",
+        item: {
+          type: "fileChange",
+          id: "fc_1",
+          status: "completed",
+          changes: [{ path: "a.js", kind: "update", diff: "D".repeat(1000) }],
+        },
+      },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_compact_1",
+        turnId: "turn_compact_1",
+        item: {
+          type: "mcpToolCall",
+          id: "mcp_1",
+          server: "srv",
+          tool: "t",
+          status: "completed",
+          result: { big: "R".repeat(1200) },
+        },
+      },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_compact_1",
+        turnId: "turn_compact_1",
+        item: { type: "agentMessage", id: "msg_mid", text: "A".repeat(3000) },
+      },
+    });
+    client._handleNotification({
+      method: "turn/diff/updated",
+      params: { threadId: "thr_compact_1", turnId: "turn_compact_1", diff: "Z".repeat(4000) },
+    });
+    client._handleNotification({
+      method: "thread/tokenUsage/updated",
+      params: {
+        threadId: "thr_compact_1",
+        turnId: "turn_compact_1",
+        tokenUsage: {
+          modelContextWindow: 200_000,
+          last: { inputTokens: 10_000, cachedInputTokens: 8_000, outputTokens: 500, totalTokens: 10_500 },
+        },
+      },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_compact_1",
+        turnId: "turn_compact_1",
+        item: { type: "contextCompaction", id: "cmp_1" },
+      },
+    });
+    for (let i = 0; i < 5; i++) {
+      client._handleNotification({
+        method: "warning",
+        params: {
+          threadId: "thr_compact_1",
+          turnId: "turn_compact_1",
+          message: `warn_${i}_` + "W".repeat(700),
+        },
+      });
+    }
+
+    const pollBg = await client.getTurnStatus("thr_compact_1", "turn_compact_1", 5);
+    const serialized = JSON.stringify(pollBg);
+    assert.equal(pollBg.status, "running_in_background");
+    assert.deepEqual(Object.keys(pollBg).sort(), [
+      "contextCompacted",
+      "elapsedMs",
+      "pendingApprovals",
+      "progress",
+      "status",
+      "threadId",
+      "tokenUsage",
+      "turnId",
+      "warnings",
+    ]);
+    assert.deepEqual(pollBg.progress, {
+      commandCount: 10,
+      fileChangeCount: 1,
+      mcpToolCallCount: 1,
+      assistantChars: 3000,
+    });
+    assert.equal(pollBg.contextCompacted, true);
+    assert.equal(pollBg.tokenUsage.contextTokens, 10_500);
+    assert.equal(pollBg.warnings.length, 3);
+    assert.ok(pollBg.warnings[0].startsWith("warn_2_"));
+    assert.ok(pollBg.warnings.every((w) => w.length <= 500));
+    assert.ok(
+      serialized.length < 2_500,
+      `Expected compact background payload (<2500 bytes), got ${serialized.length}`
+    );
+
+    // Approval arrival returns full payload with pendingApprovals and full evidence intact
+    client.pendingApprovals.set("apr_compact", {
+      approvalId: "apr_compact",
+      rpcId: 99,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_compact_1", turnId: "turn_compact_1", command: "npm test" },
+      createdAt: Date.now(),
+      conn: {},
+    });
+    const approvalPoll = await client.getTurnStatus("thr_compact_1", "turn_compact_1", 5);
+    assert.equal(approvalPoll.status, "awaiting_approval");
+    assert.equal(approvalPoll.pendingApprovals.length, 1);
+    assert.equal(approvalPoll.commands.length, 10);
+    assert.equal(approvalPoll.assistantResponse.length, 3000);
+
+    // Responding to approval and timing out again returns compact running_in_background
+    const postApprovalBg = await client.respondToApproval({
+      approvalId: "apr_compact",
+      decision: "accept",
+      waitTimeoutMs: 5,
+    });
+    assert.equal(postApprovalBg.status, "running_in_background");
+    assert.equal("commands" in postApprovalBg, false);
+    assert.equal(postApprovalBg.progress.commandCount, 10);
+
+    // Terminal completion still returns full evidence and all 5 warnings
+    client._handleNotification({
+      method: "turn/completed",
+      params: {
+        threadId: "thr_compact_1",
+        turn: { id: "turn_compact_1", status: "completed", items: [] },
+      },
+    });
+    const finalRes = await client.getTurnStatus("thr_compact_1", "turn_compact_1", 5);
+    assert.equal(finalRes.status, "completed");
+    assert.equal(finalRes.commands.length, 10);
+    assert.equal(finalRes.fileChanges.length, 1);
+    assert.equal(finalRes.mcpToolCalls.length, 1);
+    assert.equal(finalRes.assistantResponse.length, 3000);
+    assert.equal(finalRes.warnings.length, 5);
+
+    // runReview returning running_in_background omits bulky custom target instructions, keeps reviewThreadId
+    const revBg = await client.runReview({
+      cwd: "/tmp/repo",
+      targetType: "custom",
+      instructions: "I".repeat(5000),
+      waitTimeoutMs: 5,
+    });
+    assert.equal(revBg.status, "running_in_background");
+    assert.equal(revBg.reviewThreadId, "thr_compact_rev");
+    assert.equal("target" in revBg, false);
+    assert.equal("assistantResponse" in revBg, false);
+
+    // One-shot CLI mode (compactBackgroundSummary: false) preserves captured partial output on timeout
+    const cliClient = new CodexAppServerClient({
+      idleShutdownMs: 0,
+      compactBackgroundSummary: false,
+    });
+    cliClient.ensureConnected = async () => ({ codexBin: "mock" });
+    cliClient.request = async (method, params) => {
+      if (method === "thread/start") {
+        return { thread: { id: "thr_cli_partial", status: { type: "idle" } }, cwd: params.cwd };
+      }
+      if (method === "turn/start") {
+        queueMicrotask(() => {
+          cliClient._handleNotification({
+            method: "item/completed",
+            params: {
+              threadId: "thr_cli_partial",
+              turnId: "turn_cli_partial",
+              item: { type: "agentMessage", id: "msg_cli", text: "Partial CLI output" },
+            },
+          });
+        });
+        return { turn: { id: "turn_cli_partial" } };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    };
+    const cliPartial = await cliClient.runTurn({
+      prompt: "cli partial",
+      cwd: "/tmp/repo",
+      waitTimeoutMs: 20,
+    });
+    assert.equal(cliPartial.status, "running_in_background");
+    assert.equal(cliPartial.assistantResponse, "Partial CLI output");
   }
 });

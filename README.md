@@ -34,7 +34,7 @@ Antigravity ←─ MCP ─→ Codex App Bridge ←─ JSON-RPC ─→ codex app-
 
 Antigravity calls the bridge’s local MCP tools. The Node.js bridge communicates with Codex App Server over standard input and output using JSON-RPC 2.0.
 
-Codex manages the threads and runs the tasks. The bridge tracks each turn and relays progress, approval requests, and results to Antigravity.
+Codex manages the threads and runs the tasks. The bridge waits up to 120 seconds per call by default (configurable via `CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS` for shorter-timeout MCP hosts), returns compact progress while a turn runs in the background, and relays full results and approval requests to Antigravity.
 
 [Configuration and tools](docs/reference.md)
 

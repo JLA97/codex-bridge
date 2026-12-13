@@ -1,5 +1,10 @@
 import { existsSync, readdirSync } from "node:fs";
 import path from "node:path";
+import {
+  DEFAULT_WAIT_TIMEOUTS,
+  WAIT_TIMEOUT_ENV_VAR,
+  WAIT_TIMEOUT_LIMITS,
+} from "./app-server-client.mjs";
 
 function detectBundledComputerUse(codexHome) {
   if (!codexHome) return { cacheExists: false, packages: {} };
@@ -174,7 +179,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_turn_send",
     description:
-      "Send a task/turn to Codex via codex app-server. Supports creating a new thread ('new', default), branching from persisted history ('fork'), or continuing an idle thread ('resume' — preferred for follow-ups on the same task to preserve context and prompt cache). Supports decoupled sandbox network access (`networkAccess`) and extra writable directories (`writableRoots`), macOS Computer Use (`useComputerUse: true`), and interactive approval forwarding (`approvalHandling: 'defer'`). Summaries include `tokenUsage` (context window ratio & cache hit rates when reported) and `contextCompacted`. Returns `running_in_background` after `waitTimeoutMs` (default 45000ms) with `threadId` and `turnId` for `codex_turn_status`.",
+      `Send a task/turn to Codex via codex app-server. Supports creating a new thread ('new', default), branching from persisted history ('fork'), or continuing an idle thread ('resume' — preferred for follow-ups on the same task to preserve context and prompt cache). Supports decoupled sandbox network access (\`networkAccess\`) and extra writable directories (\`writableRoots\`), macOS Computer Use (\`useComputerUse: true\`), and interactive approval forwarding (\`approvalHandling: 'defer'\`). Terminal and approval summaries include full outputs plus \`tokenUsage\` and \`contextCompacted\`. Returns compact \`running_in_background\` progress after \`waitTimeoutMs\` (default ${DEFAULT_WAIT_TIMEOUTS.codex_turn_send}ms, configurable via ${WAIT_TIMEOUT_ENV_VAR}) with \`threadId\` and \`turnId\` for \`codex_turn_status\`.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -269,10 +274,11 @@ export const TOOL_DEFINITIONS = [
         },
         waitTimeoutMs: {
           type: "integer",
-          minimum: 1000,
-          maximum: 120000,
+          minimum: WAIT_TIMEOUT_LIMITS.codex_turn_send.min,
+          maximum: WAIT_TIMEOUT_LIMITS.codex_turn_send.max,
+          default: DEFAULT_WAIT_TIMEOUTS.codex_turn_send,
           description:
-            "Milliseconds to wait before returning running_in_background (default 45000, safely below MCP host timeout).",
+            `Milliseconds to wait before returning compact running_in_background progress (default ${DEFAULT_WAIT_TIMEOUTS.codex_turn_send}, configurable via ${WAIT_TIMEOUT_ENV_VAR}, safely below 180s MCP host timeout).`,
         },
       },
       required: ["prompt"],
@@ -282,7 +288,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_turn_status",
     description:
-      "Wait on an active Codex turn started in this MCP session (when codex_turn_send returned 'running_in_background').",
+      "Wait on an active Codex turn started in this MCP session (when codex_turn_send or codex_review_start returned 'running_in_background').",
     inputSchema: {
       type: "object",
       properties: {
@@ -290,9 +296,11 @@ export const TOOL_DEFINITIONS = [
         turnId: { type: "string" },
         waitTimeoutMs: {
           type: "integer",
-          minimum: 500,
-          maximum: 120000,
-          description: "How long to wait for completion or next approval (default 45000).",
+          minimum: WAIT_TIMEOUT_LIMITS.codex_turn_status.min,
+          maximum: WAIT_TIMEOUT_LIMITS.codex_turn_status.max,
+          default: DEFAULT_WAIT_TIMEOUTS.codex_turn_status,
+          description:
+            `How long to wait for completion or next approval before returning compact running_in_background progress (default ${DEFAULT_WAIT_TIMEOUTS.codex_turn_status}, configurable via ${WAIT_TIMEOUT_ENV_VAR}).`,
         },
       },
       required: ["threadId", "turnId"],
@@ -364,9 +372,11 @@ export const TOOL_DEFINITIONS = [
         },
         waitTimeoutMs: {
           type: "integer",
-          minimum: 0,
-          maximum: 120000,
-          description: "Milliseconds to wait for turn completion after sending decision (default 45000).",
+          minimum: WAIT_TIMEOUT_LIMITS.codex_approval_respond.min,
+          maximum: WAIT_TIMEOUT_LIMITS.codex_approval_respond.max,
+          default: DEFAULT_WAIT_TIMEOUTS.codex_approval_respond,
+          description:
+            `Milliseconds to wait for turn completion after sending decision (default ${DEFAULT_WAIT_TIMEOUTS.codex_approval_respond}, configurable via ${WAIT_TIMEOUT_ENV_VAR}; 0 returns acknowledgment immediately).`,
         },
       },
       required: ["approvalId", "decision"],
@@ -408,9 +418,11 @@ export const TOOL_DEFINITIONS = [
         },
         waitTimeoutMs: {
           type: "integer",
-          minimum: 1000,
-          maximum: 120000,
-          description: "Milliseconds to wait before returning running_in_background (default 45000).",
+          minimum: WAIT_TIMEOUT_LIMITS.codex_review_start.min,
+          maximum: WAIT_TIMEOUT_LIMITS.codex_review_start.max,
+          default: DEFAULT_WAIT_TIMEOUTS.codex_review_start,
+          description:
+            `Milliseconds to wait before returning compact running_in_background progress (default ${DEFAULT_WAIT_TIMEOUTS.codex_review_start}, configurable via ${WAIT_TIMEOUT_ENV_VAR}).`,
         },
       },
       required: ["cwd"],
@@ -470,6 +482,18 @@ export function validateToolArgs(name, args) {
       throw new Error(
         `Invalid value '${v}' for '${k}' in '${name}'. Allowed: ${propSchema.enum.join(", ")}.`
       );
+    }
+    if (k === "waitTimeoutMs") {
+      if (
+        typeof v !== "number" ||
+        !Number.isInteger(v) ||
+        v < propSchema.minimum ||
+        v > propSchema.maximum
+      ) {
+        throw new Error(
+          `Invalid value '${String(v)}' for 'waitTimeoutMs' in '${name}'. Expected an integer between ${propSchema.minimum} and ${propSchema.maximum}.`
+        );
+      }
     }
   }
 }
@@ -656,11 +680,7 @@ export async function executeTool(client, name, rawArgs = {}) {
     }
 
     case "codex_turn_status": {
-      return client.getTurnStatus(
-        args.threadId,
-        args.turnId,
-        args.waitTimeoutMs ?? 45_000
-      );
+      return client.getTurnStatus(args.threadId, args.turnId, args.waitTimeoutMs);
     }
 
     case "codex_turn_interrupt": {

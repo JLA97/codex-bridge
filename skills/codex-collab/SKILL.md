@@ -15,8 +15,9 @@ Always prefer the persistent **`codex-bridge_app-server`** MCP server tools (`co
    - Once all active turns and pending approvals on a thread finish, `codex-bridge` automatically unsubscribes so the thread can be opened in `Codex.app` without lock contention.
 
 2. **Poll Long Tasks Safely (`waitTimeoutMs` & `codex_turn_status`)**
-   - `codex_turn_send`, `codex_turn_status`, and `codex_approval_respond` default to `waitTimeoutMs: 45000` (45s) — well below the MCP host's 180s call timeout — so you always receive `{ threadId, turnId, status: "running_in_background" }` cleanly on long jobs.
-   - Loop with `codex_turn_status({ threadId, turnId })` until `status` reaches `"completed"`, `"awaiting_approval"`, `"failed"`, or `"interrupted"`.
+   - `codex_turn_send`, `codex_turn_status`, `codex_approval_respond`, and `codex_review_start` default to `waitTimeoutMs: 120000` (120s, configurable via `CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS` for shorter-timeout MCP hosts) — safely below Antigravity's 180s MCP call timeout.
+   - When a turn is still running at timeout, the bridge returns a **compact** `status: "running_in_background"` payload (`threadId`, `turnId`, `elapsedMs`, `progress` counts, `tokenUsage`, `contextCompacted`, bounded `warnings`) without repeating bulky command outputs or diffs; full outputs return once the turn reaches `"completed"`, `"awaiting_approval"`, `"failed"`, or `"interrupted"`.
+   - Loop with `codex_turn_status({ threadId, turnId })` until a terminal or approval state is reached (pass a shorter explicit `waitTimeoutMs` if you need control back sooner).
    - Cancelling an MCP tool call only stops waiting; call `codex_turn_interrupt({ threadId, turnId })` when you actually want Codex to abort execution.
 
 3. **Handle Interactive Approvals (`status: "awaiting_approval"`)**
@@ -27,9 +28,9 @@ Always prefer the persistent **`codex-bridge_app-server`** MCP server tools (`co
    - Verify readiness first via `codex_capabilities` (`computerUse.ready === true`).
    - Modern Codex App (`unified-computer-use@openai-bundled`) exposes macOS UI control via the **`cua_repl` MCP server** (`js` tool), while older bundles attach a `computer-use` skill. `codex_turn_send({ useComputerUse: true, ... })` verifies that an enabled plugin + active `cua_repl` tool catalog (or skill) is present on the target thread, failing fast with an actionable reason if unavailable.
 
-5. **Isolate Parallel Edits & Multi-Turn Loops**
+5. **Isolate Parallel Edits & Heavy Loops**
    - In Git repositories, pass a dedicated `git worktree` path as `cwd` when running parallel edits.
-   - Delegate multi-round polling or approval workflows to the `codex-delegate` subagent to keep the main chat concise.
+   - Use direct persistent MCP calls for short tasks and routine 1–2 round reviews; reserve the `codex-delegate` subagent for independent concurrent work or heavy multi-round approval workflows.
 
 ## Collaboration Playbook
 
@@ -60,8 +61,8 @@ Always prefer the persistent **`codex-bridge_app-server`** MCP server tools (`co
     2. Freeze the issue list for untouched PR hunks: do not re-open untouched baseline hunks for fresh non-blocking critiques — for untouched code, surface only newly noticed credible P0/blocker defects (flagging wholly unrelated legacy blockers separately for a scope decision).
     3. If the original thread is unavailable, run a fresh read-only delta check with the retained fix diff and open findings; if the baseline was materially rewritten (e.g., rebased) and cannot be reconstructed cleanly, declare a new Round 1 full-diff baseline explicitly.
 - **Direct Call vs. Async `codex-delegate`**:
-  - **Default to direct `codex_turn_send`** with the compact handoff contract: `codex-delegate` is itself a subagent with prompt, schema-read, and polling overhead, so spawning it for a single slow turn increases total main-side token spend rather than reducing it. Avoid firing other `codex_*` calls concurrently with a blocking `codex_turn_status` wait (some MCP hosts serialize calls per server).
-  - Reserve `codex-delegate` (`invoke_subagent`) for cases where the main agent has **independent concurrent work** to run in parallel, or where multi-round approvals, heavy polling, or verbose logs would inflate subsequent main-chat context more than the subagent overhead. When delegating follow-up turns on an existing task, explicitly pass the active `threadId`, `mode: "resume"` (or `"fork"`), and whether local edits/escalations are disallowed.
+  - **Default to direct `codex_turn_send` / `codex_review_start`** with the compact handoff contract for short tasks and routine 1–2 round reviews: with the 120s default wait window and compact `running_in_background` polls, direct calls avoid spawning `codex-delegate` (whose subagent prompt and schema-read overhead can increase total main-side token spend). Avoid firing other `codex_*` calls concurrently with a blocking `codex_turn_status` wait (some MCP hosts serialize calls per server).
+  - Reserve `codex-delegate` (`invoke_subagent`) for cases where the main agent has **independent concurrent work** to run in parallel, or for **very long multi-round approval workflows** where interactive back-and-forth would clutter the main chat. When delegating follow-up turns on an existing task, explicitly pass the active `threadId`, `mode: "resume"` (or `"fork"`), and whether local edits/escalations are disallowed.
 - **Triage Critically — Verify What Decides, Avoid Double Reading**:
   - Before adopting Codex's design claim or defect report, locate the specific contract, call site, or failing repro supporting that decision and verify key premises; stop expanding inspection once evidence is sufficient, and widen only when evidence conflicts, the baseline shifted, or blast radius is unclear. Adopt real, in-scope defects (including legacy defects directly depended on, triggered/exposed, or broken by the change) and dismiss unrelated historical debt, speculative edge cases, redundant guards, or unrelated refactors (briefly noting what was skipped and why).
   - Respect task scope: if reviewing your own authorized implementation, fix verified in-scope defects directly; if the user requested a standalone review only, report findings first and ask before editing.
@@ -73,10 +74,10 @@ Always prefer the persistent **`codex-bridge_app-server`** MCP server tools (`co
 | Check auth, Computer Use (`cua_repl`), skills & sections | `codex_capabilities` | `{ cwd? }` |
 | Browse persisted Codex Desktop threads | `codex_thread_list` | `{ cwd?, searchTerm?, sectionId?, archived?, cursor?, limit? }` |
 | Read persisted thread turns (lock-free) | `codex_thread_read` | `{ threadId, turnLimit?: 5, cursor?, itemsView? }` |
-| Run new task / fork Desktop thread / Computer Use | `codex_turn_send` | `{ mode?: "new" \| "fork" \| "resume", prompt, threadId?, cwd?, sandbox?, networkAccess?, writableRoots?, title?, sectionId?, useComputerUse?, approvalHandling? }` |
+| Run new task / fork Desktop thread / Computer Use | `codex_turn_send` | `{ mode?: "new" \| "fork" \| "resume", prompt, threadId?, cwd?, sandbox?, networkAccess?, writableRoots?, title?, sectionId?, useComputerUse?, approvalHandling?, waitTimeoutMs? }` |
 | Poll in-progress turn | `codex_turn_status` | `{ threadId, turnId, waitTimeoutMs? }` |
-| Reply to command / permission / MCP approval | `codex_approval_respond` | `{ approvalId, decision, scope?, content?, answers? }` |
+| Reply to command / permission / MCP approval | `codex_approval_respond` | `{ approvalId, decision, scope?, content?, answers?, waitTimeoutMs? }` |
 | List active approval callbacks | `codex_pending_approvals` | `{ threadId?, turnId? }` |
 | Stop active turn | `codex_turn_interrupt` | `{ threadId, turnId }` |
-| Run native Codex diff/branch review | `codex_review_start` | `{ cwd, targetType?: "uncommittedChanges" \| "baseBranch" \| "commit" \| "custom" }` |
+| Run native Codex diff/branch review | `codex_review_start` | `{ cwd, targetType?: "uncommittedChanges" \| "baseBranch" \| "commit" \| "custom", waitTimeoutMs? }` |
 | Rename, move section, or archive thread | `codex_thread_organize` | `{ threadId, name?, sectionId?, archive? }` |

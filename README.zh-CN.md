@@ -33,7 +33,7 @@ Antigravity ←─ MCP ─→ Codex App Bridge ←─ JSON-RPC ─→ codex app-
 
 Antigravity 调用本机桥接服务提供的 MCP 工具。桥接服务用 Node.js 运行，通过标准输入输出与 Codex App Server 交换 JSON-RPC 2.0 消息。
 
-Codex 负责管理会话和执行任务。桥接服务跟踪每轮任务，把进度、审批请求和执行结果传回 Antigravity。
+Codex 负责管理会话和执行任务。桥接服务默认单次等待最长 120 秒（超时更短的 MCP 宿主可通过 `CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS` 调低），长任务执行中仅返回精简进度以避免上下文膨胀，并在完成或需要审批时把完整结果传回 Antigravity。
 
 [配置与工具参考（英文）](docs/reference.md)
 

@@ -1,9 +1,9 @@
 #!/usr/bin/env node
-import { CodexAppServerClient } from "./app-server-client.mjs";
+import { CodexAppServerClient, DEFAULT_WAIT_TIMEOUTS } from "./app-server-client.mjs";
 import { TOOL_DEFINITIONS, executeTool } from "./tools.mjs";
 
 const SERVER_NAME = "codex-bridge";
-const SERVER_VERSION = "0.2.1";
+const SERVER_VERSION = "0.2.2";
 const SUPPORTED_MCP_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const PREFERRED_FALLBACK_PROTOCOL = "2025-03-26";
 const MAX_MCP_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB cap
@@ -327,7 +327,10 @@ async function runCli(argv) {
     return;
   }
 
-  const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+  const client = new CodexAppServerClient({
+    idleShutdownMs: 0,
+    compactBackgroundSummary: false,
+  });
   try {
     let result;
     if (cmd === "call") {
@@ -345,6 +348,14 @@ async function runCli(argv) {
         );
       }
       result = await executeTool(client, toolName, parsed);
+      if (
+        result &&
+        typeof result === "object" &&
+        (result.status === "running_in_background" || result.status === "awaiting_approval")
+      ) {
+        result.cliLifecycleWarning =
+          "One-shot CLI process is exiting and closing its local app-server instance. Use the persistent MCP server for long-running polling or interactive approvals.";
+      }
     } else if (cmd === "capabilities") {
       result = await executeTool(client, "codex_capabilities", {
         ...(rest[0] ? { cwd: rest[0] } : {}),
@@ -365,7 +376,7 @@ async function runCli(argv) {
       const opts = {
         mode: "new",
         approvalHandling: "decline",
-        waitTimeoutMs: 120_000,
+        waitTimeoutMs: DEFAULT_WAIT_TIMEOUTS.codex_turn_send,
       };
       for (let i = 0; i < rest.length; i++) {
         const arg = rest[i];

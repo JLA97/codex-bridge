@@ -16,18 +16,21 @@ agy plugin install https://github.com/JLA97/codex-bridge
 agy plugin install /path/to/codex-bridge
 ```
 
-Run `agy plugin list` to check that `codex-bridge` is enabled. The plugin includes the `codex-bridge_app-server` MCP server, [collaboration rules](../rules/AGENTS.md), the [codex-collab skill](../skills/codex-collab/SKILL.md) and the [codex-delegate agent](../agents/codex-delegate.md) for background tasks.
+Run `agy plugin list` to check that `codex-bridge` is enabled. The plugin includes the `codex-bridge_app-server` MCP server, [collaboration rules](../rules/AGENTS.md), the [codex-collab skill](../skills/codex-collab/SKILL.md) and the [codex-delegate agent](../agents/codex-delegate.md) for concurrent work or heavy approval loops.
 
 ## Other MCP hosts
 
-For Claude Code, Cursor or another stdio MCP client, point the client at the launcher in your checkout.
+For Claude Code, Cursor or another stdio MCP client, point the client at the launcher in your checkout. By default, waiting tools (`codex_turn_send`, `codex_turn_status`, `codex_approval_respond`, `codex_review_start`) wait up to **120 seconds** (`120000` ms) after setup RPCs complete before returning compact `running_in_background` progress (leaving headroom under Antigravity's 180s MCP call deadline). On MCP hosts with shorter call timeouts (e.g., 60s), set `CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS` in the server `env` (clamped per tool to `[minimum, 120000]`: `1000` for send/review, `500` for status, `0` for approval where `0` returns a resolution acknowledgment without waiting; invalid values emit one `stderr` warning and fall back to `120000`):
 
 ```json
 {
   "mcpServers": {
     "codex-bridge": {
       "command": "/bin/sh",
-      "args": ["/absolute/path/to/codex-bridge/scripts/codex-bridge-mcp", "--mcp"]
+      "args": ["/absolute/path/to/codex-bridge/scripts/codex-bridge-mcp", "--mcp"],
+      "env": {
+        "CODEX_BRIDGE_DEFAULT_WAIT_TIMEOUT_MS": "45000"
+      }
     }
   }
 }
@@ -49,12 +52,12 @@ For Claude Code, Cursor or another stdio MCP client, point the client at the lau
 | `codex_capabilities` | Check `codex app-server` version, auth, `cua_repl` Computer Use readiness, loaded skills, MCP connectors, and Desktop sections. |
 | `codex_thread_list` | Browse active or archived `Codex.app` threads (filter by `cwd`, `searchTerm`, `sectionId`, `cursor`) without session locks. |
 | `codex_thread_read` | Read persisted turns, messages, commands, file changes, MCP calls, and observed `contextCompacted` flags of any thread without locking it. |
-| `codex_turn_send` | Start a `"new"` thread, `"fork"` an open Desktop thread, or `"resume"` an idle thread (`sandbox`, `networkAccess`, `writableRoots`, `useComputerUse`, `approvalHandling`, 45s wait window). Returns `tokenUsage` (context window ratio & cache hit rates) and `contextCompacted`. |
-| `codex_turn_status` | Poll an active background turn (`status: "running_in_background"`) until completion or approval. |
+| `codex_turn_send` | Start a `"new"` thread, `"fork"` an open Desktop thread, or `"resume"` an idle thread (`sandbox`, `networkAccess`, `writableRoots`, `useComputerUse`, `approvalHandling`, 120s default wait window). Returns compact `running_in_background` progress on timeout, or full outputs plus `tokenUsage` and `contextCompacted` on terminal/approval states. |
+| `codex_turn_status` | Poll an active background turn (`status: "running_in_background"`, 120s default wait window) until completion or approval; intermediate timeouts return compact progress without repeating bulky outputs. |
 | `codex_pending_approvals` | Inspect queued command, file, permission, user-input, or MCP elicitation callbacks. |
-| `codex_approval_respond` | Send an explicit decision (`accept`, `acceptForSession`, `decline`, `cancel`) and continue waiting on the turn. |
+| `codex_approval_respond` | Send an explicit decision (`accept`, `acceptForSession`, `decline`, `cancel`) and continue waiting on the turn (120s default wait window; `0` returns acknowledgment immediately). |
 | `codex_turn_interrupt` | Cancel a running Codex turn, await its terminal event, and release the thread subscription. |
-| `codex_review_start` | Run Codex's native code reviewer (`review/start`) on uncommitted changes, branches, commits, or custom instructions (`instructions` applies only to `targetType: "custom"`). |
+| `codex_review_start` | Run Codex's native code reviewer (`review/start`, 120s default wait window) on uncommitted changes, branches, commits, or custom instructions (`instructions` applies only to `targetType: "custom"`). |
 | `codex_thread_organize` | Rename threads, move threads across `Codex.app` sidebar sections, or archive/unarchive threads. |
 
 ## Sandbox examples
