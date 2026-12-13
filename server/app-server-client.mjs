@@ -460,10 +460,19 @@ export function normalizeThreadTokenUsage(raw) {
 }
 
 class TurnTracker {
-  constructor({ threadId, turnId, approvalHandling = "defer" }) {
+  constructor({
+    threadId,
+    turnId,
+    approvalHandling = "defer",
+    isReviewTurn = false,
+    fromNotificationOnly = false,
+  }) {
     this.threadId = threadId;
     this.turnId = turnId;
     this.approvalHandling = approvalHandling;
+    this.isReviewTurn = Boolean(isReviewTurn);
+    this.hasReviewMode = false;
+    this.fromNotificationOnly = Boolean(fromNotificationOnly);
     this.policyLocked = false;
     this.status = "running"; // running | completed | failed | interrupted
     this.turnError = null;
@@ -473,6 +482,7 @@ class TurnTracker {
     this.deltasByItemId = new Map();
     this.completedMessagesById = new Map();
     this.messageOrder = [];
+    this.reviewExitText = null;
 
     this.latestPlan = null;
     this.latestDiff = null;
@@ -574,6 +584,17 @@ class TurnTracker {
         }
         break;
       }
+      case "enteredReviewMode": {
+        this.hasReviewMode = true;
+        break;
+      }
+      case "exitedReviewMode": {
+        this.hasReviewMode = true;
+        if (typeof item.review === "string" && item.review.trim()) {
+          this.reviewExitText = item.review;
+        }
+        break;
+      }
       default:
         break;
     }
@@ -588,7 +609,22 @@ class TurnTracker {
         parts.push(this.deltasByItemId.get(id));
       }
     }
-    return parts.join("\n\n").trim();
+    const text = parts.join("\n\n").trim();
+    if (text) return text;
+    return typeof this.reviewExitText === "string" ? this.reviewExitText.trim() : "";
+  }
+
+  hasCapturedActivity() {
+    return (
+      this.messageOrder.length > 0 ||
+      this.commandsById.size > 0 ||
+      this.fileChangesById.size > 0 ||
+      this.mcpCallsById.size > 0 ||
+      this.latestPlan !== null ||
+      this.latestDiff !== null ||
+      this.reviewExitText !== null ||
+      this.hasReviewMode
+    );
   }
 
   isTerminal() {
@@ -817,7 +853,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "antigravity-codex-bridge",
             title: "Antigravity Codex Bridge",
-            version: "0.2.0",
+            version: "0.2.1",
           },
           capabilities: {
             experimentalApi: true,
@@ -970,7 +1006,7 @@ export class CodexAppServerClient {
     }
   }
 
-  _getOrCreateTracker(threadId, turnId, requestedPolicy) {
+  _getOrCreateTracker(threadId, turnId, requestedPolicy, options = {}) {
     if (!threadId || !turnId) return null;
     const key = `${threadId}:${turnId}`;
     let tracker = this.turns.get(key);
@@ -981,26 +1017,71 @@ export class CodexAppServerClient {
         threadId,
         turnId,
         approvalHandling: initialPolicy,
+        isReviewTurn: Boolean(options.isReviewTurn),
+        fromNotificationOnly: Boolean(options.fromNotificationOnly),
       });
       if (requestedPolicy) {
         tracker.policyLocked = true;
       }
       this.turns.set(key, tracker);
-    } else if (requestedPolicy && !tracker.policyLocked) {
-      tracker.approvalHandling = requestedPolicy;
-      tracker.policyLocked = true;
-    } else if (
-      requestedPolicy &&
-      tracker.policyLocked &&
-      requestedPolicy !== tracker.approvalHandling &&
-      !tracker.isTerminal()
-    ) {
-      tracker.warnings.push(
-        `Ignored approvalHandling override '${requestedPolicy}' on already-active turn '${turnId}' (keeping '${tracker.approvalHandling}').`
-      );
+    } else {
+      if (options.isReviewTurn) {
+        tracker.isReviewTurn = true;
+      }
+      if (options.fromNotificationOnly === false) {
+        tracker.fromNotificationOnly = false;
+      }
+      if (requestedPolicy && !tracker.policyLocked) {
+        tracker.approvalHandling = requestedPolicy;
+        tracker.policyLocked = true;
+      } else if (
+        requestedPolicy &&
+        tracker.policyLocked &&
+        requestedPolicy !== tracker.approvalHandling &&
+        !tracker.isTerminal()
+      ) {
+        tracker.warnings.push(
+          `Ignored approvalHandling override '${requestedPolicy}' on already-active turn '${turnId}' (keeping '${tracker.approvalHandling}').`
+        );
+      }
     }
     this.latestTurnByThread.set(threadId, tracker);
     return tracker;
+  }
+
+  _findActiveReviewTracker(threadId) {
+    if (!threadId) return null;
+    for (const tracker of this.turns.values()) {
+      if (
+        tracker.threadId === threadId &&
+        !tracker.isTerminal() &&
+        (tracker.isReviewTurn || tracker.hasReviewMode)
+      ) {
+        return tracker;
+      }
+    }
+    return null;
+  }
+
+  _reconcileOrphanReviewTurnTrackers(threadId, keepTurnId = null) {
+    if (!threadId) return;
+    for (const [key, tracker] of this.turns.entries()) {
+      if (
+        tracker.threadId === threadId &&
+        tracker.turnId !== keepTurnId &&
+        !tracker.isTerminal() &&
+        tracker.fromNotificationOnly &&
+        !tracker.hasCapturedActivity()
+      ) {
+        this._evictTurnEntry(key, tracker);
+      }
+    }
+    if (keepTurnId) {
+      const kept = this.turns.get(`${threadId}:${keepTurnId}`);
+      if (kept && this.latestTurnByThread.get(threadId) !== kept) {
+        this.latestTurnByThread.set(threadId, kept);
+      }
+    }
   }
 
   _findExistingTracker(threadId, turnId) {
@@ -1081,7 +1162,19 @@ export class CodexAppServerClient {
     switch (msg.method) {
       case "turn/started": {
         if (p.threadId && p.turn?.id) {
-          this._getOrCreateTracker(p.threadId, p.turn.id);
+          const key = `${p.threadId}:${p.turn.id}`;
+          if (!this.turns.has(key)) {
+            const activeReview = this._findActiveReviewTracker(p.threadId);
+            if (activeReview && activeReview.turnId !== p.turn.id) {
+              // codex app-server may emit an auxiliary turn/started with a separate internal
+              // turnId during review/start while all items and turn/completed arrive on the
+              // review turnId. Skip creating an orphan tracker that would never complete.
+              break;
+            }
+          }
+          this._getOrCreateTracker(p.threadId, p.turn.id, undefined, {
+            fromNotificationOnly: true,
+          });
         }
         break;
       }
@@ -1773,7 +1866,9 @@ export class CodexAppServerClient {
         throw new Error("codex app-server turn/start did not return a turn.id");
       }
 
-      const tracker = this._getOrCreateTracker(threadId, turnId, approvalHandling);
+      const tracker = this._getOrCreateTracker(threadId, turnId, approvalHandling, {
+        fromNotificationOnly: false,
+      });
       this._endInFlightTurnStart(trackedStartThreadId, startToken);
       trackedStartThreadId = null;
       if (this.pendingTurnPolicyOwnerByThread.get(threadId) === startToken) {
@@ -1881,16 +1976,38 @@ export class CodexAppServerClient {
         threadId,
         target,
       });
+      const reviewThreadId = revRes?.reviewThreadId || threadId;
+      if (reviewThreadId !== threadId) {
+        this.subscribedThreads.add(reviewThreadId);
+      }
       const turnId = revRes?.turn?.id;
-      const tracker = this._getOrCreateTracker(threadId, turnId, "decline");
+      if (!turnId) {
+        throw new Error("codex app-server review/start did not return a turn.id");
+      }
+      const tracker = this._getOrCreateTracker(reviewThreadId, turnId, "decline", {
+        isReviewTurn: true,
+        fromNotificationOnly: false,
+      });
+      this._reconcileOrphanReviewTurnTrackers(reviewThreadId, turnId);
+      if (reviewThreadId !== threadId) {
+        this._reconcileOrphanReviewTurnTrackers(threadId, null);
+      }
+      if (tracker.isTerminal()) {
+        this.pendingTurnPolicyByThread.delete(threadId);
+        this._maybeUnsubscribeThread(reviewThreadId);
+        if (reviewThreadId !== threadId) {
+          this._maybeUnsubscribeThread(threadId);
+        }
+      }
       const summary = await this._waitOnExistingTracker(tracker, waitTimeoutMs);
       return {
-        reviewThreadId: revRes?.reviewThreadId || threadId,
+        reviewThreadId,
         target,
         ...summary,
       };
     } catch (err) {
       this.pendingTurnPolicyByThread.delete(threadId);
+      this._reconcileOrphanReviewTurnTrackers(threadId, null);
       this._maybeUnsubscribeThread(threadId);
       throw err;
     }

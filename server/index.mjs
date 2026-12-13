@@ -3,7 +3,7 @@ import { CodexAppServerClient } from "./app-server-client.mjs";
 import { TOOL_DEFINITIONS, executeTool } from "./tools.mjs";
 
 const SERVER_NAME = "codex-bridge";
-const SERVER_VERSION = "0.2.0";
+const SERVER_VERSION = "0.2.1";
 const SUPPORTED_MCP_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const PREFERRED_FALLBACK_PROTOCOL = "2025-03-26";
 const MAX_MCP_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB cap

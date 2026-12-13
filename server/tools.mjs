@@ -29,6 +29,8 @@ function summarizeTurnItems(items = []) {
   const fileChanges = [];
   const mcpCalls = [];
   let contextCompacted = false;
+  let hasAssistantMessage = false;
+  let reviewExitText = null;
   for (const item of items) {
     if (!item || typeof item !== "object") continue;
     if (item.type === "userMessage") {
@@ -43,6 +45,13 @@ function summarizeTurnItems(items = []) {
       messages.push({ role: "user", text: texts });
     } else if (item.type === "agentMessage") {
       messages.push({ role: "assistant", text: item.text });
+      if (typeof item.text === "string" && item.text.trim()) {
+        hasAssistantMessage = true;
+      }
+    } else if (item.type === "exitedReviewMode") {
+      if (typeof item.review === "string" && item.review.trim()) {
+        reviewExitText = item.review;
+      }
     } else if (item.type === "commandExecution") {
       commands.push({
         command: item.command,
@@ -65,6 +74,9 @@ function summarizeTurnItems(items = []) {
     } else if (item.type === "contextCompaction") {
       contextCompacted = true;
     }
+  }
+  if (!hasAssistantMessage && reviewExitText) {
+    messages.push({ role: "assistant", text: reviewExitText });
   }
   return { messages, commands, fileChanges, mcpCalls, contextCompacted };
 }
@@ -387,7 +399,8 @@ export const TOOL_DEFINITIONS = [
         },
         instructions: {
           type: "string",
-          description: "Custom review instructions when targetType='custom'.",
+          description:
+            "Custom review instructions when targetType='custom' (ignored for other targetTypes).",
         },
         ephemeral: {
           type: "boolean",

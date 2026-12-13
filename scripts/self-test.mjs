@@ -1682,3 +1682,264 @@ test("tokenUsage normalization, strict active telemetry routing, compaction sema
     assert.equal(summaryRead.turns[2].contextCompacted, false);
   }
 });
+
+test("runReview reconciles orphan turn/started IDs, supports exitedReviewMode fallback, and allows clean resume", async () => {
+  const { CodexAppServerClient } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+  const { executeTool } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+  );
+
+  // 1. Live 0.172.0 shape: enteredReviewMode(T1) + orphan turn/started(T2) + exitedReviewMode(T1) + agentMessage(T1) + turn/completed(T1)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.ensureConnected = async () => ({ codexBin: "mock" });
+    const unsubscribed = [];
+    client.safeUnsubscribe = async (threadId) => {
+      unsubscribed.push(threadId);
+      client.subscribedThreads.delete(threadId);
+    };
+
+    let resumeTurnSent = null;
+    client.request = async (method, params) => {
+      if (method === "thread/start") {
+        return {
+          thread: { id: "thr_rev_1", status: { type: "idle" } },
+          sandbox: { type: "readOnly", networkAccess: false },
+          model: "gpt-mock",
+          cwd: params.cwd,
+        };
+      }
+      if (method === "review/start") {
+        queueMicrotask(() => {
+          client._handleNotification({
+            method: "item/completed",
+            params: {
+              threadId: "thr_rev_1",
+              turnId: "turn_rev_1",
+              item: { type: "enteredReviewMode", id: "item_enter", review: "changes" },
+            },
+          });
+          client._handleNotification({
+            method: "turn/started",
+            params: {
+              threadId: "thr_rev_1",
+              turn: { id: "turn_orphan_internal", status: "inProgress" },
+            },
+          });
+          client._handleNotification({
+            method: "item/completed",
+            params: {
+              threadId: "thr_rev_1",
+              turnId: "turn_rev_1",
+              item: { type: "exitedReviewMode", id: "item_exit", review: "LGTM" },
+            },
+          });
+          client._handleNotification({
+            method: "item/completed",
+            params: {
+              threadId: "thr_rev_1",
+              turnId: "turn_rev_1",
+              item: { type: "agentMessage", id: "msg_final", text: "LGTM" },
+            },
+          });
+          client._handleNotification({
+            method: "turn/completed",
+            params: {
+              threadId: "thr_rev_1",
+              turn: { id: "turn_rev_1", status: "completed", items: [] },
+            },
+          });
+        });
+        return { reviewThreadId: "thr_rev_1", turn: { id: "turn_rev_1" } };
+      }
+      if (method === "thread/resume") {
+        return {
+          thread: { id: params.threadId, status: { type: "idle" } },
+          sandbox: { type: "readOnly", networkAccess: false },
+          model: "gpt-mock",
+          cwd: "/tmp/repo",
+        };
+      }
+      if (method === "turn/start") {
+        resumeTurnSent = params;
+        queueMicrotask(() => {
+          client._handleNotification({
+            method: "item/completed",
+            params: {
+              threadId: params.threadId,
+              turnId: "turn_recheck_2",
+              item: { type: "agentMessage", id: "msg_recheck", text: "Recheck passed" },
+            },
+          });
+          client._handleNotification({
+            method: "turn/completed",
+            params: {
+              threadId: params.threadId,
+              turn: { id: "turn_recheck_2", status: "completed", items: [] },
+            },
+          });
+        });
+        return { turn: { id: "turn_recheck_2" } };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    };
+
+    const rev = await client.runReview({ cwd: "/tmp/repo", waitTimeoutMs: 500 });
+    assert.equal(rev.status, "completed");
+    assert.equal(rev.assistantResponse, "LGTM"); // No duplication between exitedReviewMode and agentMessage
+    assert.equal(client.turns.has("thr_rev_1:turn_orphan_internal"), false);
+    assert.equal(client._hasActiveTurnForThread("thr_rev_1"), false);
+    assert.deepEqual(unsubscribed, ["thr_rev_1"]);
+
+    // Resuming the completed review thread with a sandbox override must not be blocked by an orphan turn
+    const recheck = await client.runTurn({
+      mode: "resume",
+      threadId: rev.reviewThreadId,
+      prompt: "Recheck fix delta only",
+      networkAccess: true,
+      approvalHandling: "decline",
+      waitTimeoutMs: 500,
+    });
+    assert.equal(recheck.status, "completed");
+    assert.equal(recheck.assistantResponse, "Recheck passed");
+    assert.deepEqual(resumeTurnSent.sandboxPolicy, { type: "readOnly", networkAccess: true });
+  }
+
+  // 2. Race: orphan turn/started arrives BEFORE review/start resolves, and only exitedReviewMode carries verdict
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.ensureConnected = async () => ({ codexBin: "mock" });
+    const unsubscribed = [];
+    client.safeUnsubscribe = async (threadId) => {
+      unsubscribed.push(threadId);
+      client.subscribedThreads.delete(threadId);
+    };
+
+    client.request = async (method, params) => {
+      if (method === "thread/start") {
+        return {
+          thread: { id: "thr_rev_2", status: { type: "idle" } },
+          sandbox: { type: "readOnly", networkAccess: false },
+          model: "gpt-mock",
+          cwd: params.cwd,
+        };
+      }
+      if (method === "review/start") {
+        // Emit orphan turn/started AND early completion before review/start resolves
+        client._handleNotification({
+          method: "turn/started",
+          params: {
+            threadId: "thr_rev_2",
+            turn: { id: "turn_early_orphan", status: "inProgress" },
+          },
+        });
+        client._handleNotification({
+          method: "item/completed",
+          params: {
+            threadId: "thr_rev_2",
+            turnId: "turn_rev_2",
+            item: { type: "exitedReviewMode", id: "item_exit_only", review: "Finding #1: null deref" },
+          },
+        });
+        client._handleNotification({
+          method: "turn/completed",
+          params: {
+            threadId: "thr_rev_2",
+            turn: { id: "turn_rev_2", status: "completed", items: [] },
+          },
+        });
+        return { reviewThreadId: "thr_rev_2", turn: { id: "turn_rev_2" } };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    };
+
+    const rev = await client.runReview({ cwd: "/tmp/repo", waitTimeoutMs: 500 });
+    assert.equal(rev.status, "completed");
+    assert.equal(rev.assistantResponse, "Finding #1: null deref");
+    assert.equal(client.turns.has("thr_rev_2:turn_early_orphan"), false);
+    assert.equal(client._hasActiveTurnForThread("thr_rev_2"), false);
+    assert.deepEqual(unsubscribed, ["thr_rev_2"]);
+  }
+
+  // 3. codex_thread_read falls back to exitedReviewMode when no agentMessage exists, without duplicating when both exist
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.request = async (method, params) => {
+      if (method === "thread/read") {
+        return { thread: { id: params.threadId, name: "Review History" } };
+      }
+      if (method === "thread/turns/list") {
+        return {
+          data: [
+            {
+              id: "turn_both",
+              status: "completed",
+              items: [
+                { type: "exitedReviewMode", review: "Same verdict" },
+                { type: "agentMessage", text: "Same verdict" },
+              ],
+            },
+            {
+              id: "turn_exit_only",
+              status: "completed",
+              items: [{ type: "exitedReviewMode", review: "Only exit review verdict" }],
+            },
+          ],
+          nextCursor: null,
+        };
+      }
+      throw new Error(`Unexpected RPC: ${method}`);
+    };
+
+    const readRes = await executeTool(client, "codex_thread_read", {
+      threadId: "thr_hist_rev",
+      itemsView: "full",
+    });
+    assert.deepEqual(readRes.turns[0].messages, [
+      { role: "assistant", text: "Only exit review verdict" },
+    ]);
+    assert.deepEqual(readRes.turns[1].messages, [
+      { role: "assistant", text: "Same verdict" },
+    ]);
+  }
+
+  // 4. Orphan reconciliation preserves a notification-created tracker that already captured real turn activity
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client._handleNotification({
+      method: "turn/started",
+      params: {
+        threadId: "thr_overlap",
+        turn: { id: "turn_real_pending", status: "inProgress" },
+      },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_overlap",
+        turnId: "turn_real_pending",
+        item: { type: "agentMessage", id: "msg_real", text: "Captured real output" },
+      },
+    });
+    client._handleNotification({
+      method: "turn/started",
+      params: {
+        threadId: "thr_overlap",
+        turn: { id: "turn_empty_orphan", status: "inProgress" },
+      },
+    });
+    client._getOrCreateTracker("thr_overlap", "turn_review", "decline", {
+      isReviewTurn: true,
+      fromNotificationOnly: false,
+    });
+    client._reconcileOrphanReviewTurnTrackers("thr_overlap", "turn_review");
+    assert.equal(client.turns.has("thr_overlap:turn_empty_orphan"), false);
+    assert.equal(client.turns.has("thr_overlap:turn_real_pending"), true);
+    assert.equal(
+      client.turns.get("thr_overlap:turn_real_pending").getAssistantText(),
+      "Captured real output"
+    );
+  }
+});

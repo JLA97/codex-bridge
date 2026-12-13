@@ -37,6 +37,7 @@ For Claude Code, Cursor or another stdio MCP client, point the client at the lau
 
 - Read saved conversations with `codex_thread_list` and `codex_thread_read`. They read persisted history without resuming a thread or taking it away from an open desktop window. In-flight messages may still be missing from the saved history.
 - Use `codex_turn_send` with `mode: "fork"` to continue from an open conversation in a new thread. Use `mode: "resume"` for an idle thread. The bridge unsubscribes once turns and approvals finish.
+- For code reviews, run Round 1 on the full baseline diff with `codex_review_start` (note: `instructions` is forwarded only when `targetType: "custom"`; for routine iterations, skip unrelated historical debt unless directly coupled to or broken by the change). After fixes, recheck on the idle review thread with `codex_turn_send` (`mode: "resume"`, `approvalHandling: "decline"`), sending only the incremental fix delta since the prior reviewed state and open findings under Issue Freeze.
 - Forks and resumed threads inherit sandbox and reviewer settings. When reopening a saved thread, pass custom `writableRoots` and `networkAccess` again if the task depends on them.
 - Check `codex_capabilities` for available connectors and macOS Computer Use. A turn with `useComputerUse: true` checks for an active `cua_repl` tool or the legacy `computer-use` skill before starting.
 - For interactive approvals, use the persistent MCP server. When a turn returns `awaiting_approval`, show the operation or question to the user and relay their decision with `codex_approval_respond`.
@@ -53,7 +54,7 @@ For Claude Code, Cursor or another stdio MCP client, point the client at the lau
 | `codex_pending_approvals` | Inspect queued command, file, permission, user-input, or MCP elicitation callbacks. |
 | `codex_approval_respond` | Send an explicit decision (`accept`, `acceptForSession`, `decline`, `cancel`) and continue waiting on the turn. |
 | `codex_turn_interrupt` | Cancel a running Codex turn, await its terminal event, and release the thread subscription. |
-| `codex_review_start` | Run Codex's native code reviewer (`review/start`) on uncommitted changes, branches, commits, or custom instructions. |
+| `codex_review_start` | Run Codex's native code reviewer (`review/start`) on uncommitted changes, branches, commits, or custom instructions (`instructions` applies only to `targetType: "custom"`). |
 | `codex_thread_organize` | Rename threads, move threads across `Codex.app` sidebar sections, or archive/unarchive threads. |
 
 ## Sandbox examples

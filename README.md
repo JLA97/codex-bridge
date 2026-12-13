@@ -22,7 +22,7 @@ Run `codex login` to sign in. Then open a new Antigravity session and try this p
 
 - **Catch up on a project** by reading the commands, file changes, and test results saved in a Codex desktop thread without resuming it.
 - **Explore another approach** by forking an open thread. Codex keeps the original context and records the new discussion separately.
-- **Review a branch** by asking Codex to check Antigravity’s changes against the base branch before you merge.
+- **Review a branch** by asking Codex to check Antigravity’s changes against the base branch before you merge, then resume the review thread with only the incremental fix diff after updates.
 
 ## Architecture
 
