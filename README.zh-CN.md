@@ -2,6 +2,8 @@
 
 [English](README.md) · **简体中文**
 
+> 主战场在 Codex、想在 Codex 里调用本机 Antigravity？请看反向姐妹项目 **[Antigravity Bridge](https://github.com/JLA97/antigravity-bridge)**。
+
 **把这段话发给你的 Agent**
 
 ```text
@@ -33,7 +35,11 @@ Antigravity 调用本机桥接服务提供的 MCP 工具。桥接服务用 Node.
 
 Codex 负责管理会话和执行任务。桥接服务跟踪每轮任务，把进度、审批请求和执行结果传回 Antigravity。
 
-[配置与工具参考（英文）](docs/reference.md) · [在 Codex 里用 Antigravity](https://github.com/JLA97/antigravity-bridge)
+[配置与工具参考（英文）](docs/reference.md)
+
+## 姐妹项目
+
+- **[Antigravity Bridge](https://github.com/JLA97/antigravity-bridge)** — 反向桥接插件，用于在 Codex 中调用本机 Google Antigravity（`Codex → Antigravity`）。可按主开发环境任选其一，或两边同时安装，实现 Codex ↔ Antigravity 的双向跨模型独立 Review 与疑难排查。
 
 ## 致谢
 

@@ -2,6 +2,8 @@
 
 **English** · [简体中文](README.zh-CN.md)
 
+> Primarily working in Codex and want to call your local Antigravity instead? See the companion project **[Antigravity Bridge](https://github.com/JLA97/antigravity-bridge)**.
+
 **Send this prompt to your coding agent**
 
 ```text
@@ -34,7 +36,11 @@ Antigravity calls the bridge’s local MCP tools. The Node.js bridge communicate
 
 Codex manages the threads and runs the tasks. The bridge tracks each turn and relays progress, approval requests, and results to Antigravity.
 
-[Configuration and tools](docs/reference.md) · [Use Antigravity in Codex](https://github.com/JLA97/antigravity-bridge)
+[Configuration and tools](docs/reference.md)
+
+## Companion project
+
+- **[Antigravity Bridge](https://github.com/JLA97/antigravity-bridge)** — the reverse bridge for calling your local Google Antigravity from Codex (`Codex → Antigravity`). Use either bridge based on your primary workspace, or install both for bidirectional cross-model reviews and independent diagnosis.
 
 ## Acknowledgements
 
