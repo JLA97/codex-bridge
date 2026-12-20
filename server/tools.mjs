@@ -257,7 +257,7 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           enum: ["defer", "accept_once", "accept_for_session", "decline"],
           description:
-            "How this bridge handles approval callbacks: 'defer' (default) pauses and returns pendingApprovals to caller; 'accept_once'/'accept_for_session' auto-approves; 'decline' rejects escalations.",
+            "How this bridge handles approval callbacks (including verified Codex-spawned subagents): 'defer' (default) pauses and returns pendingApprovals to caller; 'accept_once'/'accept_for_session' auto-approves permitted decisions; 'decline' rejects escalations.",
         },
         model: {
           type: "string",
@@ -288,7 +288,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_turn_status",
     description:
-      "Wait on an active Codex turn started in this MCP session (when codex_turn_send or codex_review_start returned 'running_in_background').",
+      "Wait on an active Codex turn started in this MCP session (when codex_turn_send or codex_review_start returned 'running_in_background'). Waits on local session events without issuing history RPCs, and surfaces verified subagent approvals for the turn.",
     inputSchema: {
       type: "object",
       properties: {
@@ -310,7 +310,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_turn_interrupt",
     description:
-      "Interrupt/cancel a running Codex turn, wait briefly for its terminal event, and release the thread subscription.",
+      "Interrupt/cancel a running Codex turn, wait briefly for terminal settlement, and release the thread subscription once no active turns or approvals remain.",
     inputSchema: {
       type: "object",
       properties: {
@@ -324,7 +324,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_pending_approvals",
     description:
-      "List any pending command, file-change, permission, Computer Use / MCP elicitation, or user-input requests waiting for a decision.",
+      "List any pending command, file-change, permission, Computer Use / MCP elicitation, or user-input requests waiting for a decision. Filtering by threadId/turnId includes verified descendant subagent requests (annotated with rootThreadId/rootTurnId).",
     inputSchema: {
       type: "object",
       properties: {
@@ -343,7 +343,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_approval_respond",
     description:
-      "Respond to a pending Codex approval/elicitation request (from pendingApprovals) and resume waiting for the turn outcome.",
+      "Respond to a pending Codex approval/elicitation request (from pendingApprovals) and resume waiting for the turn outcome. For an internal subagent approval owned by an active parent turn, waitTimeoutMs > 0 resumes waiting on the parent turn; waitTimeoutMs: 0 returns immediate physical acknowledgment (with rootThreadId/rootTurnId).",
     inputSchema: {
       type: "object",
       properties: {

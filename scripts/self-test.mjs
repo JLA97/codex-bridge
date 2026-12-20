@@ -2372,3 +2372,2900 @@ test("default waitTimeoutMs single source, env override bounds, argument validat
     assert.equal(cliPartial.assistantResponse, "Partial CLI output");
   }
 });
+
+
+test("subagent approval routing, multi-level lineage, out-of-order reconciliation, and concurrency policy safety", async () => {
+  const { CodexAppServerClient } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+  const { executeTool } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+  );
+
+  // A1-A4: Parent defer / accept_once / accept_for_session / decline inherited by subagent
+  for (const modeSpec of [
+    { policy: "defer", expectedAuto: null, expectedStatus: "awaiting_approval" },
+    { policy: "accept_once", expectedAuto: "accept", expectedStatus: "running_in_background" },
+    { policy: "accept_for_session", expectedAuto: "acceptForSession", expectedStatus: "running_in_background" },
+    { policy: "decline", expectedAuto: "decline", expectedStatus: "running_in_background" },
+  ]) {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client.ensureConnected = async () => ({});
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "thr_p" } };
+      if (method === "turn/start") return { turn: { id: "turn_p" } };
+      throw new Error(method);
+    };
+
+    const runPromise = client.runTurn({
+      prompt: "delegate",
+      approvalHandling: modeSpec.policy,
+      waitTimeoutMs: 40,
+    });
+
+    setTimeout(() => {
+      client._handleNotification({
+        method: "item/started",
+        params: {
+          threadId: "thr_p",
+          turnId: "turn_p",
+          item: { type: "subAgentActivity", id: "sa_1", kind: "started", agentThreadId: "thr_c", agentPath: "/root/a" },
+        },
+      });
+      // A10: duplicate item/completed for same relationship must be idempotent
+      client._handleNotification({
+        method: "item/completed",
+        params: {
+          threadId: "thr_p",
+          turnId: "turn_p",
+          item: { type: "subAgentActivity", id: "sa_1", kind: "started", agentThreadId: "thr_c", agentPath: "/root/a" },
+        },
+      });
+      client._handleNotification({
+        method: "turn/started",
+        params: { threadId: "thr_c", turn: { id: "turn_c", status: "inProgress" } },
+      });
+      client._handleServerRequest(client.activeConn, {
+        id: 1001,
+        method: "item/commandExecution/requestApproval",
+        params: {
+          threadId: "thr_c",
+          turnId: "turn_c",
+          itemId: "cmd_1",
+          command: "pytest",
+          availableDecisions: ["accept", "acceptForSession", "decline", "cancel"],
+        },
+      });
+    }, 5);
+
+    const res = await runPromise;
+    assert.equal(res.status, modeSpec.expectedStatus, `policy=${modeSpec.policy}`);
+    if (modeSpec.expectedAuto === null) {
+      assert.equal(sent.length, 0);
+      assert.equal(res.threadId, "thr_p");
+      assert.equal(res.turnId, "turn_p");
+      assert.equal(res.pendingApprovals.length, 1);
+      assert.equal(res.pendingApprovals[0].params.threadId, "thr_c");
+      assert.equal(res.pendingApprovals[0].rootThreadId, "thr_p");
+      assert.equal(res.pendingApprovals[0].rootTurnId, "turn_p");
+    } else {
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0].id, 1001);
+      assert.equal(sent[0].result.decision, modeSpec.expectedAuto);
+      assert.equal(client.pendingApprovals.size, 0);
+    }
+  }
+
+  // A5 & A6: Grandchild P -> C -> G visibility + strict isolation from unrelated parent P2 -> C2
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {};
+    client.ensureConnected = async () => ({});
+    let seq = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: `thr_p${++seq}` } };
+      if (method === "turn/start") return { turn: { id: `turn_p${seq}` } };
+      throw new Error(method);
+    };
+
+    const p1 = await client.runTurn({ prompt: "p1", approvalHandling: "defer", waitTimeoutMs: 10 });
+    const p2 = await client.runTurn({ prompt: "p2", approvalHandling: "accept_for_session", waitTimeoutMs: 10 });
+    assert.equal(p1.status, "running_in_background");
+    assert.equal(p2.status, "running_in_background");
+
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_p1",
+        turnId: "turn_p1",
+        item: { type: "collabAgentToolCall", id: "col_1", tool: "spawnAgent", status: "completed", senderThreadId: "thr_p1", receiverThreadIds: ["thr_c1"] },
+      },
+    });
+    client._handleNotification({
+      method: "thread/started",
+      params: { thread: { id: "thr_g1", parentThreadId: "thr_c1" } },
+    });
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "thr_c1", turn: { id: "turn_c1", status: "inProgress" } },
+    });
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "thr_g1", turn: { id: "turn_g1", status: "inProgress" } },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_p2",
+        turnId: "turn_p2",
+        item: { type: "subAgentActivity", id: "sa_2", kind: "started", agentThreadId: "thr_c2" },
+      },
+    });
+
+    client._handleServerRequest(client.activeConn, {
+      id: 2001,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_g1", turnId: "turn_g1", itemId: "cmd_g", command: "make test" },
+    });
+
+    const p1List = (await executeTool(client, "codex_pending_approvals", { threadId: "thr_p1", turnId: "turn_p1" })).pendingApprovals;
+    const c1List = (await executeTool(client, "codex_pending_approvals", { threadId: "thr_c1" })).pendingApprovals;
+    const g1List = (await executeTool(client, "codex_pending_approvals", { threadId: "thr_g1", turnId: "turn_g1" })).pendingApprovals;
+    const allList = (await executeTool(client, "codex_pending_approvals", {})).pendingApprovals;
+    const p2List = (await executeTool(client, "codex_pending_approvals", { threadId: "thr_p2", turnId: "turn_p2" })).pendingApprovals;
+
+    assert.equal(p1List.length, 1);
+    assert.equal(c1List.length, 1);
+    assert.equal(g1List.length, 1);
+    assert.equal(allList.length, 1);
+    assert.equal(p2List.length, 0);
+    assert.equal(p1List[0].rootThreadId, "thr_p1");
+    assert.equal(p1List[0].rootTurnId, "turn_p1");
+  }
+
+  // A7 & A8 & A9: Out-of-order child approval before relationship & before parent turn/start resolves
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client.ensureConnected = async () => ({});
+    let resolveParentStart;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "thr_ooo_p" } };
+      if (method === "turn/start") {
+        await new Promise((r) => (resolveParentStart = r));
+        return { turn: { id: "turn_ooo_p" } };
+      }
+      throw new Error(method);
+    };
+
+    const runP = client.runTurn({
+      prompt: "early child",
+      approvalHandling: "accept_for_session",
+      waitTimeoutMs: 40,
+    });
+    // Wait until turn/start is in flight
+    while (!resolveParentStart) await new Promise((r) => setTimeout(r, 2));
+
+    // Child approval arrives BEFORE relationship and BEFORE parent turn/start resolves
+    client._handleServerRequest(client.activeConn, {
+      id: 3001,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_ooo_c", turnId: "turn_ooo_c", command: "npm test" },
+    });
+    assert.equal(sent.length, 0);
+    assert.equal(client.pendingApprovals.size, 1);
+
+    // Relationship arrives -> reconciles against unambiguous in-flight parent start!
+    client._handleNotification({
+      method: "item/started",
+      params: {
+        threadId: "thr_ooo_p",
+        turnId: "turn_ooo_p",
+        item: { type: "subAgentActivity", id: "sa_ooo", kind: "started", agentThreadId: "thr_ooo_c" },
+      },
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].result.decision, "acceptForSession");
+    assert.equal(client.pendingApprovals.size, 0);
+
+    resolveParentStart();
+    const res = await runP;
+    assert.equal(res.status, "running_in_background");
+  }
+
+  // A7 (manual surfaced safety): Once surfaced to caller, later lineage must NOT silently auto-accept
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client.ensureConnected = async () => ({});
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "thr_surf_p" } };
+      if (method === "turn/start") return { turn: { id: "turn_surf_p" } };
+      throw new Error(method);
+    };
+
+    await client.runTurn({ prompt: "p", approvalHandling: "accept_for_session", waitTimeoutMs: 10 });
+    client._handleServerRequest(client.activeConn, {
+      id: 3101,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_surf_c", turnId: "turn_surf_c", command: "rm -rf /tmp/x" },
+    });
+    // Caller inspects pending approvals -> marks surfacedForManual
+    const listed = await executeTool(client, "codex_pending_approvals", {});
+    assert.equal(listed.pendingApprovals.length, 1);
+
+    // Now lineage arrives late -> must NOT silently auto-accept a surfaced request
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_surf_p",
+        turnId: "turn_surf_p",
+        item: { type: "subAgentActivity", id: "sa_surf", kind: "started", agentThreadId: "thr_surf_c" },
+      },
+    });
+    assert.equal(sent.length, 0);
+    assert.equal(client.pendingApprovals.size, 1);
+  }
+
+  // A11, A12, A13, A14: wait/forkedFromId do not grant authority; locked bridge-owned child keeps own policy; humanCommand & availableDecisions guards
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client.ensureConnected = async () => ({});
+    let idx = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: idx++ === 0 ? "thr_auth_p" : "thr_own_c" } };
+      if (method === "turn/start") return { turn: { id: idx === 1 ? "turn_auth_p" : "turn_own_c" } };
+      throw new Error(method);
+    };
+
+    await client.runTurn({ prompt: "p", approvalHandling: "accept_for_session", waitTimeoutMs: 10 });
+
+    // A11: collab wait and forkedFromId must NOT create parent approval inheritance
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_auth_p",
+        turnId: "turn_auth_p",
+        item: { type: "collabAgentToolCall", id: "w1", tool: "wait", status: "completed", senderThreadId: "thr_auth_p", receiverThreadIds: ["thr_unrelated"] },
+      },
+    });
+    client._handleNotification({
+      method: "thread/started",
+      params: { thread: { id: "thr_forked", forkedFromId: "thr_auth_p", parentThreadId: null } },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 4001,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_unrelated", turnId: "turn_u", command: "echo 1" },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 4002,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_forked", turnId: "turn_f", command: "echo 2" },
+    });
+    assert.equal(sent.length, 0);
+
+    // A12: bridge-owned child with locked defer cannot be overridden by parent accept_for_session
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_auth_p",
+        turnId: "turn_auth_p",
+        item: { type: "subAgentActivity", id: "sa_own", kind: "started", agentThreadId: "thr_own_c" },
+      },
+    });
+    await client.runTurn({ prompt: "own", approvalHandling: "defer", waitTimeoutMs: 10 });
+    client._handleServerRequest(client.activeConn, {
+      id: 4003,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_own_c", turnId: "turn_own_c", command: "echo 3" },
+    });
+    assert.equal(sent.length, 0);
+
+    // A13 & A14: humanCommand & availableDecisions guards on verified child
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_auth_p",
+        turnId: "turn_auth_p",
+        item: { type: "subAgentActivity", id: "sa_guard", kind: "started", agentThreadId: "thr_guard_c" },
+      },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 4004,
+      method: "item/commandExecution/requestApproval",
+      params: { kind: "humanCommand", threadId: "thr_guard_c", turnId: "turn_gc", command: "sudo reboot" },
+    });
+    // No accept decision in availableDecisions -> must fall back to manual queue without invalid reply
+    client._handleServerRequest(client.activeConn, {
+      id: 4005,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thr_guard_c",
+        turnId: "turn_gc",
+        command: "curl https://example.com",
+        availableDecisions: ["decline", "cancel"],
+      },
+    });
+    assert.equal(sent.length, 0);
+    const parentPending = client._getPendingApprovalsForScope("thr_auth_p", "turn_auth_p");
+    assert.equal(parentPending.length, 2);
+
+    // Real 0.177.4 shape: accept_for_session safely narrows to "accept" when only ["accept", {...}, "cancel"] are offered
+    client._handleServerRequest(client.activeConn, {
+      id: 4006,
+      method: "item/commandExecution/requestApproval",
+      params: {
+        threadId: "thr_guard_c",
+        turnId: "turn_gc",
+        command: "echo ok",
+        availableDecisions: ["accept", { acceptWithExecpolicyAmendment: { execpolicy_amendment: ["echo", "ok"] } }, "cancel"],
+      },
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].id, 4006);
+    assert.equal(sent[0].result.decision, "accept");
+
+    // accept_once must NEVER escalate to acceptForSession; decline safely falls back to "cancel"
+    assert.equal(
+      client._tryAutoRespond(
+        "item/commandExecution/requestApproval",
+        { availableDecisions: ["acceptForSession", "cancel"] },
+        "accept_once"
+      ),
+      null
+    );
+    assert.deepEqual(
+      client._tryAutoRespond(
+        "item/commandExecution/requestApproval",
+        { availableDecisions: ["accept", "cancel"] },
+        "decline"
+      ),
+      { decision: "cancel" }
+    );
+  }
+
+  // A15, A16, A17: Concurrent starts on same thread cannot cross-authorize; older completion preserves newer pending policy; terminal tracker never auto-accepts
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    client.ensureConnected = async () => ({});
+    const startResolvers = [];
+    client.request = async (method) => {
+      if (method === "thread/resume") return { thread: { id: "thr_conc", status: { type: "idle" } } };
+      if (method === "turn/start") {
+        return new Promise((resolve) => startResolvers.push(resolve));
+      }
+      throw new Error(method);
+    };
+
+    const reqA = client.runTurn({ mode: "resume", threadId: "thr_conc", prompt: "A", approvalHandling: "accept_for_session", waitTimeoutMs: 40 });
+    const reqB = client.runTurn({ mode: "resume", threadId: "thr_conc", prompt: "B", approvalHandling: "decline", waitTimeoutMs: 40 });
+    while (startResolvers.length < 2) await new Promise((r) => setTimeout(r, 2));
+
+    // B's turn/started + approval arrive BEFORE either turn/start resolves -> must NOT get A's acceptForSession!
+    client._handleNotification({ method: "turn/started", params: { threadId: "thr_conc", turn: { id: "turn_b", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 5001,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_conc", turnId: "turn_b", command: "rm -rf ." },
+    });
+    assert.equal(sent.length, 0);
+    assert.equal(client.pendingApprovals.size, 1);
+
+    // Resolve B -> B's locked "decline" reconciles and rejects 5001
+    startResolvers[1]({ turn: { id: "turn_b" } });
+    await reqB;
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].id, 5001);
+    assert.equal(sent[0].result.decision, "decline");
+
+    // A16: Completing B while A is still in flight must NOT wipe A's pending policy
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_conc", turn: { id: "turn_b", status: "completed", items: [] } } });
+    assert.equal(client.pendingTurnPolicyByThread.get("thr_conc"), "accept_for_session");
+
+    // Resolve A and complete A
+    startResolvers[0]({ turn: { id: "turn_a" } });
+    await reqA;
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_conc", turn: { id: "turn_a", status: "completed", items: [] } } });
+
+    // A17: Late approval for already-completed auto-accept tracker turn_a must NOT auto-accept
+    client._handleServerRequest(client.activeConn, {
+      id: 5002,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_conc", turnId: "turn_a", command: "late cmd" },
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(client.pendingApprovals.size, 1);
+  }
+});
+
+test("approval respond root-wait semantics, legacy conversationId, turn-only filtering, and stale-wake protection", async () => {
+  const { CodexAppServerClient } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+  const { executeTool } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+  );
+
+  // Essential Round 2 test: child approval positive wait stays on root across child completion & sibling approval until parent completes
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    client.ensureConnected = async () => ({});
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "thr_root" } };
+      if (method === "turn/start") return { turn: { id: "turn_root" } };
+      throw new Error(method);
+    };
+
+    const runP = client.runTurn({ prompt: "big task", approvalHandling: "defer", waitTimeoutMs: 500 });
+    setTimeout(() => {
+      client._handleNotification({
+        method: "item/completed",
+        params: {
+          threadId: "thr_root",
+          turnId: "turn_root",
+          item: { type: "subAgentActivity", id: "sa_r1", kind: "started", agentThreadId: "thr_sub1" },
+        },
+      });
+      client._handleNotification({
+        method: "turn/started",
+        params: { threadId: "thr_sub1", turn: { id: "turn_sub1", status: "inProgress" } },
+      });
+      client._handleServerRequest(client.activeConn, {
+        id: 6001,
+        method: "item/commandExecution/requestApproval",
+        params: { threadId: "thr_sub1", turnId: "turn_sub1", command: "pytest unit" },
+      });
+    }, 5);
+
+    const paused1 = await runP;
+    assert.equal(paused1.status, "awaiting_approval");
+    assert.equal(paused1.threadId, "thr_root");
+    assert.equal(paused1.pendingApprovals.length, 1);
+    const apr1 = paused1.pendingApprovals[0].approvalId;
+
+    // Approve child request with positive waitTimeoutMs -> child finishes, sibling asks approval -> must wake on root with sibling approval!
+    let settledEarly = false;
+    const respond1P = executeTool(client, "codex_approval_respond", {
+      approvalId: apr1,
+      decision: "accept",
+      waitTimeoutMs: 500,
+    }).then((r) => {
+      settledEarly = true;
+      return r;
+    });
+
+    await new Promise((r) => setTimeout(r, 15));
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "thr_sub1", turnId: "turn_sub1", item: { type: "agentMessage", id: "m_c1", text: "CHILD_RESULT" } },
+    });
+    client._handleNotification({
+      method: "turn/completed",
+      params: { threadId: "thr_sub1", turn: { id: "turn_sub1", status: "completed", items: [] } },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(settledEarly, false, "child completion must NOT prematurely settle parent approval wait");
+
+    // Sibling child raises second approval -> wakes respond1P with parent context!
+    client._handleNotification({
+      method: "item/completed",
+      params: {
+        threadId: "thr_root",
+        turnId: "turn_root",
+        item: { type: "subAgentActivity", id: "sa_r2", kind: "started", agentThreadId: "thr_sub2" },
+      },
+    });
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "thr_sub2", turn: { id: "turn_sub2", status: "inProgress" } },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 6002,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_sub2", turnId: "turn_sub2", command: "pytest integration" },
+    });
+
+    const paused2 = await respond1P;
+    assert.equal(paused2.status, "awaiting_approval");
+    assert.equal(paused2.threadId, "thr_root");
+    assert.equal(paused2.turnId, "turn_root");
+    assert.equal(paused2.pendingApprovals.length, 1);
+    const apr2 = paused2.pendingApprovals[0].approvalId;
+
+    // B5: zero-wait returns physical child ack + root IDs
+    const ack2 = await executeTool(client, "codex_approval_respond", {
+      approvalId: apr2,
+      decision: "accept",
+      waitTimeoutMs: 0,
+    });
+    assert.equal(ack2.resolved, true);
+    assert.equal(ack2.threadId, "thr_sub2");
+    assert.equal(ack2.turnId, "turn_sub2");
+    assert.equal(ack2.rootThreadId, "thr_root");
+    assert.equal(ack2.rootTurnId, "turn_root");
+
+    // Parent finishes -> parent poll returns PARENT_RESULT
+    const pollP = executeTool(client, "codex_turn_status", { threadId: "thr_root", turnId: "turn_root", waitTimeoutMs: 500 });
+    setTimeout(() => {
+      client._handleNotification({
+        method: "item/completed",
+        params: { threadId: "thr_root", turnId: "turn_root", item: { type: "agentMessage", id: "m_p", text: "PARENT_RESULT" } },
+      });
+      client._handleNotification({
+        method: "turn/completed",
+        params: { threadId: "thr_root", turn: { id: "turn_root", status: "completed", items: [] } },
+      });
+    }, 10);
+    const finalParent = await pollP;
+    assert.equal(finalParent.status, "completed");
+    assert.equal(finalParent.threadId, "thr_root");
+    assert.equal(finalParent.assistantResponse, "PARENT_RESULT");
+  }
+
+  // B1-B4: Legacy conversationId visibility, legacy decision encoding, multi-turn ambiguity, and turn-only filter isolation
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client.ensureConnected = async () => ({});
+    let step = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: ++step === 1 ? "thr_leg_auto" : "thr_leg_defer" } };
+      if (method === "turn/start") return { turn: { id: step === 1 ? "turn_leg_auto" : "turn_leg_defer" } };
+      throw new Error(method);
+    };
+
+    // B2: Unambiguous active policy -> legacy execCommandApproval auto-responds with "approved"
+    await client.runTurn({ prompt: "auto", approvalHandling: "accept_once", waitTimeoutMs: 10 });
+    client._handleServerRequest(client.activeConn, {
+      id: 7001,
+      method: "execCommandApproval",
+      params: { conversationId: "thr_leg_auto", callId: "call_1", command: ["ls"], cwd: "/tmp" },
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0].result.decision, "approved");
+
+    // B1 & B4: Legacy applyPatchApproval with defer wakes thread, blocks unsubscribe, and is NOT returned by unrelated turn-only query
+    const deferRunP = client.runTurn({ prompt: "defer", approvalHandling: "defer", waitTimeoutMs: 500 });
+    setTimeout(() => {
+      client._handleServerRequest(client.activeConn, {
+        id: 7002,
+        method: "applyPatchApproval",
+        params: { conversationId: "thr_leg_defer", callId: "call_2", fileChanges: {} },
+      });
+    }, 5);
+    const legPaused = await deferRunP;
+    assert.equal(legPaused.status, "awaiting_approval");
+    assert.equal(legPaused.pendingApprovals.length, 1);
+    assert.equal(legPaused.pendingApprovals[0].scope, "thread");
+    assert.equal(client._hasPendingApprovalsForThread("thr_leg_defer"), true);
+
+    // B4: Turn-only query for unrelated turnId must NOT include thread-scoped legacy approval
+    const unrelatedTurnOnly = await executeTool(client, "codex_pending_approvals", { turnId: "turn_other" });
+    assert.equal(unrelatedTurnOnly.pendingApprovals.length, 0);
+
+    const ack = await executeTool(client, "codex_approval_respond", {
+      approvalId: legPaused.pendingApprovals[0].approvalId,
+      decision: "decline",
+      waitTimeoutMs: 0,
+    });
+    assert.equal(ack.threadId, "thr_leg_defer");
+    assert.equal(ack.turnId, null);
+    assert.equal(ack.scope, "thread");
+    assert.deepEqual(sent.at(-1).result.decision, { denied: { rejection: "Declined by caller" } });
+
+    // B3: Multiple active turns on same thread -> legacy request with no turnId must NOT guess auto-accept
+    client._getOrCreateTracker("thr_multi", "turn_m1", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client._getOrCreateTracker("thr_multi", "turn_m2", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    const beforeCount = sent.length;
+    client._handleServerRequest(client.activeConn, {
+      id: 7003,
+      method: "execCommandApproval",
+      params: { conversationId: "thr_multi", callId: "call_3", command: ["whoami"], cwd: "/tmp" },
+    });
+    assert.equal(sent.length, beforeCount);
+    assert.equal(client.pendingApprovals.size, 1);
+  }
+
+  // B7-B10: Two simultaneous approvals, serverRequest/resolved thread isolation, write throw fallback, and stale-wake protection
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    let failWrite = true;
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {
+      if (failWrite) throw new Error("transient stdin error");
+    };
+    client.ensureConnected = async () => ({});
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "thr_resil" } };
+      if (method === "turn/start") return { turn: { id: "turn_resil" } };
+      throw new Error(method);
+    };
+
+    // B9: Auto-reply write failure falls back to manual queue cleanly
+    await client.runTurn({ prompt: "write fail", approvalHandling: "accept_once", waitTimeoutMs: 10 });
+    client._handleServerRequest(client.activeConn, {
+      id: 8001,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_resil", turnId: "turn_resil", command: "echo hi" },
+    });
+    assert.equal(client.pendingApprovals.size, 1);
+    const aprWriteFail = Array.from(client.pendingApprovals.keys())[0];
+
+    // serverRequest/resolved with wrong threadId must NOT delete aprWriteFail
+    client._handleNotification({
+      method: "serverRequest/resolved",
+      params: { threadId: "thr_different", requestId: 8001 },
+    });
+    assert.equal(client.pendingApprovals.size, 1);
+
+    // Exact match removes it; subsequent manual respond gives already-resolved error
+    client._handleNotification({
+      method: "serverRequest/resolved",
+      params: { threadId: "thr_resil", requestId: 8001 },
+    });
+    assert.equal(client.pendingApprovals.size, 0);
+    await assert.rejects(
+      executeTool(client, "codex_approval_respond", { approvalId: aprWriteFail, decision: "accept", waitTimeoutMs: 0 }),
+      /already resolved/i
+    );
+
+    // B10: Request arrives and is immediately server-resolved -> waiter must keep waiting until deadline (not return early)
+    failWrite = false;
+    const tStart = Date.now();
+    const waitP = client.getTurnStatus("thr_resil", "turn_resil", 120);
+    setTimeout(() => {
+      // Simulate a non-auto-handled request that gets resolved synchronously before microtask resumes
+      client._handleServerRequest(client.activeConn, {
+        id: 8002,
+        method: "item/commandExecution/requestApproval",
+        params: { kind: "humanCommand", threadId: "thr_resil", turnId: "turn_resil", command: "check" },
+      });
+      client._handleNotification({
+        method: "serverRequest/resolved",
+        params: { threadId: "thr_resil", requestId: 8002 },
+      });
+    }, 10);
+    const res = await waitP;
+    const elapsed = Date.now() - tStart;
+    assert.equal(res.status, "running_in_background");
+    assert.ok(elapsed >= 95, `Expected wait to continue to deadline (>=95ms), elapsed=${elapsed}ms`);
+  }
+});
+
+test("lifecycle hardening: idempotent terminal transitions, unexpected thread/closed, child detachment, interruptTurn guards, and zero-RPC polling", async () => {
+  const { CodexAppServerClient } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+
+  // C5, C6, C7, C8, C9: Missing-ID ambiguity, mismatched turnId, explicit inProgress, duplicate immutability, thread/status/changed advisory
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.ensureConnected = async () => ({});
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+
+    const t1 = client._getOrCreateTracker("thr_lc", "turn_1", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    const t2 = client._getOrCreateTracker("thr_lc", "turn_2", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("thr_lc");
+
+    // C5: ID-less completion with 2 active trackers must NOT arbitrarily complete either
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_lc", turn: { status: "completed", items: [] } } });
+    assert.equal(t1.status, "running");
+    assert.equal(t2.status, "running");
+
+    // C6: Completion with different explicit turnId must NOT touch turn_1 or turn_2
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_lc", turn: { id: "turn_other", status: "completed", items: [] } } });
+    assert.equal(t1.status, "running");
+    assert.equal(t2.status, "running");
+
+    // C9: thread/status/changed (idle / notLoaded / systemError) does not prematurely settle, records systemError diagnostic
+    client._handleNotification({ method: "thread/status/changed", params: { threadId: "thr_lc", status: { type: "idle" } } });
+    client._handleNotification({ method: "thread/status/changed", params: { threadId: "thr_lc", status: { type: "notLoaded" } } });
+    client._handleNotification({ method: "thread/status/changed", params: { threadId: "thr_lc", status: { type: "systemError" } } });
+    assert.equal(t1.status, "running");
+    assert.ok(t1.errors.some((e) => /systemError/i.test(e)));
+
+    // C7: Explicit non-terminal status "inProgress" in turn/completed settles as "failed" with diagnostic (never stays non-terminal)
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_lc", turn: { id: "turn_1", status: "inProgress", items: [] } } });
+    assert.equal(t1.status, "failed");
+    assert.equal(t1.isTerminal(), true);
+    assert.match(t1.turnError.message, /non-terminal status/i);
+
+    // C8: Complete turn_2 validly, then inject conflicting "inProgress" & "failed" completions -> must remain immutable "completed"
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_lc", turn: { id: "turn_2", status: "completed", items: [{ type: "agentMessage", id: "m2", text: "OK" }] } } });
+    const completedAt = t2.completedAtWallMs;
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_lc", turn: { id: "turn_2", status: "inProgress", items: [] } } });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_lc", turn: { id: "turn_2", status: "failed", error: { message: "late" }, items: [] } } });
+    assert.equal(t2.status, "completed");
+    assert.equal(t2.turnError, null);
+    assert.equal(t2.completedAtWallMs, completedAt);
+  }
+
+  // C10, C11, C12: Unexpected thread/closed fails active turn & clears work; expected & delayed post-unsubscribe thread/closed preserve resumed turn
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._rawRequestOnConn = async (_conn, method) => {
+      if (method === "thread/unsubscribe") return { status: "unsubscribed" };
+      throw new Error(method);
+    };
+    client.ensureConnected = async () => ({});
+    let turnSeq = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "thr_close_unexp" } };
+      if (method === "thread/resume") return { thread: { id: "thr_close_delay", status: { type: "idle" } } };
+      if (method === "turn/start") return { turn: { id: `turn_cl_${++turnSeq}` } };
+      throw new Error(method);
+    };
+
+    // C10: Unexpected active-thread closure fails tracker, wakes waiter, retires approval, clears active work
+    const runUnexp = client.runTurn({ prompt: "unexp", waitTimeoutMs: 500 });
+    setTimeout(() => {
+      client._handleNotification({ method: "thread/closed", params: { threadId: "thr_close_unexp" } });
+    }, 10);
+    const unexpRes = await runUnexp;
+    assert.equal(unexpRes.status, "failed");
+    assert.match(unexpRes.turnError.message, /closed unexpectedly/i);
+    assert.equal(client.hasActiveWork(), false);
+
+    // C11 & C12: Turn 1 completes -> safeUnsubscribe records expected close -> Turn 2 resumes -> delayed thread/closed from Turn 1 must NOT fail Turn 2!
+    const tDelay1 = client._getOrCreateTracker("thr_close_delay", "turn_d1", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("thr_close_delay");
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_close_delay", turn: { id: "turn_d1", status: "completed", items: [] } } });
+    assert.equal(tDelay1.status, "completed");
+    await new Promise((r) => setTimeout(r, 5)); // allow safeUnsubscribe promise to settle
+    assert.equal(client.expectedThreadCloses.get("thr_close_delay"), 1);
+
+    const runDelay2 = client.runTurn({ mode: "resume", threadId: "thr_close_delay", prompt: "turn 2", waitTimeoutMs: 40 });
+    setTimeout(() => {
+      client._handleNotification({ method: "thread/closed", params: { threadId: "thr_close_delay" } });
+    }, 10);
+    const resDelay2 = await runDelay2;
+    assert.equal(resDelay2.status, "running_in_background", "delayed old thread/closed must NOT fail newly resumed turn");
+    assert.equal(client.subscribedThreads.has("thr_close_delay"), true);
+  }
+
+  // C13 & C14: Parent settlement detaches internal child (no orphan hasActiveWork), interrupted parent retires/declines abandoned child approvals & unsubscribes child
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const sent = [];
+    const rawRpcs = [];
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => sent.push(msg);
+    client._rawRequestOnConn = async (_conn, method, params) => {
+      rawRpcs.push({ method, params });
+      return { status: "unsubscribed" };
+    };
+    client.ensureConnected = async () => ({});
+    let seq = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: `thr_det_p${++seq}` } };
+      if (method === "turn/start") return { turn: { id: `turn_det_p${seq}` } };
+      if (method === "turn/interrupt") return {};
+      throw new Error(method);
+    };
+
+    // Case 1: Parent completes normally while child is still active (no pending approvals) -> child detached, hasActiveWork() false, child later receives genuine completion
+    await client.runTurn({ prompt: "p1", approvalHandling: "defer", waitTimeoutMs: 10 });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "thr_det_p1", turnId: "turn_det_p1", item: { type: "subAgentActivity", id: "sa_d1", kind: "started", agentThreadId: "thr_det_c1" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "thr_det_c1", turn: { id: "turn_det_c1", status: "inProgress" } } });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_det_p1", turn: { id: "turn_det_p1", status: "completed", items: [] } } });
+
+    const c1Tracker = client.turns.get("thr_det_c1:turn_det_c1");
+    assert.equal(c1Tracker.status, "running"); // never fabricated
+    assert.equal(c1Tracker.detached, true);
+    assert.equal(client.hasActiveWork(), false);
+
+    // Genuine child completion still accepted
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_det_c1", turn: { id: "turn_det_c1", status: "completed", items: [] } } });
+    assert.equal(c1Tracker.status, "completed");
+    assert.equal(c1Tracker.detached, false);
+
+    // Case 2: Parent interrupted while child has pending approval -> child detached, approval declined & retired, child unsubscribed, hasActiveWork() false!
+    await client.runTurn({ prompt: "p2", approvalHandling: "defer", waitTimeoutMs: 10 });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "thr_det_p2", turnId: "turn_det_p2", item: { type: "subAgentActivity", id: "sa_d2", kind: "started", agentThreadId: "thr_det_c2" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "thr_det_c2", turn: { id: "turn_det_c2", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 9001,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_det_c2", turnId: "turn_det_c2", command: "long_cmd" },
+    });
+    assert.equal(client.pendingApprovals.size, 1);
+
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_det_p2", turn: { id: "turn_det_p2", status: "interrupted", items: [] } } });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(sent.some((m) => m.id === 9001 && m.result?.decision === "decline"), true);
+    assert.equal(client.hasActiveWork(), false);
+    assert.equal(rawRpcs.some((r) => r.method === "thread/unsubscribe" && r.params.threadId === "thr_det_c2"), true);
+  }
+
+  // C15, C16, C17: interruptTurn terminal-only settlement & guarded unsubscribe
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const unsubCalls = [];
+    client.ensureConnected = async () => ({});
+    client.safeUnsubscribe = async (tid) => {
+      unsubCalls.push(tid);
+      client.subscribedThreads.delete(tid);
+    };
+    client.request = async (method) => {
+      if (method === "turn/interrupt") return { ok: true };
+      throw new Error(method);
+    };
+
+    // C15: Interrupt times out before terminal event (even with pending approval present!) -> keeps subscription & returns status="running"
+    client._getOrCreateTracker("thr_int1", "turn_int1", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("thr_int1");
+    client.pendingApprovals.set("apr_int", {
+      approvalId: "apr_int",
+      rpcId: 9100,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_int1", turnId: "turn_int1", command: "sleep 99" },
+      originThreadId: "thr_int1",
+      originTurnId: "turn_int1",
+      createdAt: Date.now(),
+      conn: {},
+    });
+    const t0 = Date.now();
+    const res1 = await client.interruptTurn("thr_int1", "turn_int1", 40);
+    assert.ok(Date.now() - t0 >= 30, "interruptTurn must wait for terminal settlement, not return early on pending approval");
+    assert.equal(res1.status, "running");
+    assert.equal(unsubCalls.length, 0);
+    assert.equal(client.subscribedThreads.has("thr_int1"), true);
+
+    // C16: Terminal notification arrives BEFORE turn/interrupt RPC returns -> exactly ONE unsubscribe
+    client._getOrCreateTracker("thr_int2", "turn_int2", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("thr_int2");
+    client.request = async (method) => {
+      if (method === "turn/interrupt") {
+        client._handleNotification({ method: "turn/completed", params: { threadId: "thr_int2", turn: { id: "turn_int2", status: "interrupted", items: [] } } });
+        return { ok: true };
+      }
+      throw new Error(method);
+    };
+    const res2 = await client.interruptTurn("thr_int2", "turn_int2", 40);
+    assert.equal(res2.status, "interrupted");
+    assert.deepEqual(unsubCalls.filter((t) => t === "thr_int2"), ["thr_int2"]);
+
+    // C17: Interrupting turn_a while turn_b is still active on same thread -> NO premature unsubscribe
+    client._getOrCreateTracker("thr_int3", "turn_a", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client._getOrCreateTracker("thr_int3", "turn_b", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("thr_int3");
+    client.request = async (method) => {
+      if (method === "turn/interrupt") {
+        client._handleNotification({ method: "turn/completed", params: { threadId: "thr_int3", turn: { id: "turn_a", status: "interrupted", items: [] } } });
+        return { ok: true };
+      }
+      throw new Error(method);
+    };
+    await client.interruptTurn("thr_int3", "turn_a", 40);
+    assert.equal(unsubCalls.includes("thr_int3"), false);
+    assert.equal(client.subscribedThreads.has("thr_int3"), true);
+  }
+
+  // C18, C19, Detached review cleanup, & Zero-RPC polling invariant (including ephemeral)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const unsubCalls = [];
+    const rpcLog = [];
+    client.ensureConnected = async () => ({});
+    client.safeUnsubscribe = async (tid) => {
+      unsubCalls.push(tid);
+      client.subscribedThreads.delete(tid);
+    };
+
+    // C18: Previous turn completes while concurrent resume is in flight, then resume fails -> idle thread gets unsubscribed
+    client._getOrCreateTracker("thr_fail_res", "turn_prev", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("thr_fail_res");
+    client.request = async (method) => {
+      rpcLog.push(method);
+      if (method === "thread/resume") {
+        client._handleNotification({ method: "turn/completed", params: { threadId: "thr_fail_res", turn: { id: "turn_prev", status: "completed", items: [] } } });
+        assert.equal(unsubCalls.includes("thr_fail_res"), false);
+        throw new Error("simulated resume failure");
+      }
+      throw new Error(method);
+    };
+    await assert.rejects(
+      client.runTurn({ mode: "resume", threadId: "thr_fail_res", prompt: "next", waitTimeoutMs: 10 }),
+      /simulated resume failure/
+    );
+    assert.deepEqual(unsubCalls, ["thr_fail_res"]);
+
+    // Detached reviewThreadId releases original thread policy & subscription immediately
+    client.request = async (method) => {
+      rpcLog.push(method);
+      if (method === "thread/start") return { thread: { id: "thr_rev_src" } };
+      if (method === "review/start") return { reviewThreadId: "thr_rev_detached", turn: { id: "turn_rev_det" } };
+      throw new Error(method);
+    };
+    const revBg = await client.runReview({ cwd: "/tmp/repo", waitTimeoutMs: 15 });
+    assert.equal(revBg.status, "running_in_background");
+    assert.equal(client.pendingTurnPolicyByThread.has("thr_rev_src"), false);
+    assert.equal(unsubCalls.includes("thr_rev_src"), true);
+    assert.equal(client.subscribedThreads.has("thr_rev_detached"), true);
+
+    // C19: Terminal event retires exact stale approvals while preserving unrelated approvals
+    client.pendingApprovals.set("apr_stale", {
+      approvalId: "apr_stale",
+      rpcId: 9201,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_rev_detached", turnId: "turn_rev_det", command: "x" },
+      originThreadId: "thr_rev_detached",
+      originTurnId: "turn_rev_det",
+      createdAt: Date.now(),
+      conn: {},
+    });
+    client.pendingApprovals.set("apr_keep", {
+      approvalId: "apr_keep",
+      rpcId: 9202,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "thr_other", turnId: "turn_other", command: "y" },
+      originThreadId: "thr_other",
+      originTurnId: "turn_other",
+      createdAt: Date.now(),
+      conn: {},
+    });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "thr_rev_detached", turn: { id: "turn_rev_det", status: "completed", items: [] } } });
+    assert.equal(client.pendingApprovals.has("apr_stale"), false);
+    assert.equal(client.pendingApprovals.has("apr_keep"), true);
+
+    // Zero-RPC polling invariant (including ephemeral threads)
+    client.request = async (method) => {
+      rpcLog.push(method);
+      if (method === "thread/start") return { thread: { id: "thr_eph", ephemeral: true } };
+      if (method === "turn/start") return { turn: { id: "turn_eph" } };
+      throw new Error(`Unexpected RPC during polling: ${method}`);
+    };
+    const ephBg = await client.runTurn({ prompt: "eph", ephemeral: true, waitTimeoutMs: 10 });
+    assert.equal(ephBg.status, "running_in_background");
+    const rpcsBeforePoll = rpcLog.length;
+    const poll1 = await client.getTurnStatus("thr_eph", "turn_eph", 15);
+    const poll2 = await client.getTurnStatus("thr_eph", "turn_eph", 15);
+    assert.equal(poll1.status, "running_in_background");
+    assert.equal(poll2.status, "running_in_background");
+    assert.equal(rpcLog.length, rpcsBeforePoll, "normal getTurnStatus polling must issue zero app-server RPCs");
+  }
+
+  // C20: Retired connection teardown after replacement must NOT clobber replacement lineage, policies, or subscriptions
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const oldConn = { closed: false, pendingRequests: new Map() };
+    const newConn = { closed: false, pendingRequests: new Map() };
+    client.activeConn = newConn;
+    client.subscribedThreads.add("thr_new");
+    client._linkChildThread("thr_new_child", "thr_new", "turn_new", "subAgentActivity");
+    client._setInFlightStartPolicy("thr_new", Symbol("newStart"), "accept_once");
+    client.expectedThreadCloses.set("thr_old_unsub", 1);
+
+    client._teardownConnection(oldConn, new Error("retired conn exited late"));
+    assert.equal(client.activeConn, newConn);
+    assert.equal(client.subscribedThreads.has("thr_new"), true);
+    assert.equal(client.parentByChildThread.has("thr_new_child"), true);
+    assert.equal(client.inFlightStartPoliciesByThread.has("thr_new"), true);
+    assert.equal(client.expectedThreadCloses.get("thr_old_unsub"), 1);
+  }
+});
+
+
+test("adversarial review regressions: concurrent turn isolation, reused children, legacy ownership, empty availableDecisions, multi-level ordering, sync close, and bounded history", async () => {
+  const { CodexAppServerClient } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+  const { executeTool } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+  );
+
+  // Finding 1: Explicit unresolved turnId B must NEVER borrow turn A's accept_for_session across ALL 120 event permutations (both direct and child with rootTurnId=B)
+  function permutations(arr) {
+    if (arr.length <= 1) return [arr];
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      const rest = arr.slice(0, i).concat(arr.slice(i + 1));
+      for (const p of permutations(rest)) out.push([arr[i], ...p]);
+    }
+    return out;
+  }
+
+  for (const variant of ["direct", "child_rootTurnId"]) {
+    const events = ["resolveA", "resolveB", "startedA", "startedB", "reqB"];
+    for (const order of permutations(events)) {
+      const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+      const replies = [];
+      const starts = [];
+      client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+      client._writeJsonOnConn = (_conn, msg) => {
+        if (msg.method === undefined) replies.push(msg);
+      };
+      client.safeUnsubscribe = async (tid) => {
+        client.subscribedThreads.delete(tid);
+      };
+      client.request = async (method) => {
+        if (method === "thread/resume") return { thread: { id: "P", status: { type: "idle" } } };
+        if (method === "turn/start") return new Promise((r) => starts.push(r));
+        throw new Error(method);
+      };
+
+      const pA = client.runTurn({ mode: "resume", threadId: "P", prompt: "A", approvalHandling: "accept_for_session", waitTimeoutMs: 0 });
+      const pB = client.runTurn({ mode: "resume", threadId: "P", prompt: "B", approvalHandling: "decline", waitTimeoutMs: 0 });
+      while (starts.length < 2) await new Promise((r) => setImmediate(r));
+
+      if (variant === "child_rootTurnId") {
+        client._handleNotification({ method: "thread/started", params: { thread: { id: "C", parentThreadId: "P" } } });
+        client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "CX", rootTurnId: "B", status: "inProgress" } } });
+      }
+
+      for (const ev of order) {
+        if (ev === "resolveA") {
+          starts[0]({ turn: { id: "A" } });
+          await pA;
+        } else if (ev === "resolveB") {
+          starts[1]({ turn: { id: "B" } });
+          await pB;
+        } else if (ev === "startedA") {
+          client._handleNotification({ method: "turn/started", params: { threadId: "P", turn: { id: "A", status: "inProgress" } } });
+        } else if (ev === "startedB") {
+          client._handleNotification({ method: "turn/started", params: { threadId: "P", turn: { id: "B", status: "inProgress" } } });
+        } else if (ev === "reqB") {
+          client._handleServerRequest(client.activeConn, {
+            id: 7,
+            method: "item/commandExecution/requestApproval",
+            params:
+              variant === "direct"
+                ? { threadId: "P", turnId: "B", availableDecisions: ["accept", "cancel"] }
+                : { threadId: "C", turnId: "CX", availableDecisions: ["accept", "cancel"] },
+          });
+        }
+      }
+
+      assert.equal(replies.length, 1, `${variant} order=${order.join(",")} should emit 1 reply`);
+      assert.equal(
+        replies[0].result.decision,
+        "cancel",
+        `${variant} order=${order.join(",")} leaked decision=${replies[0].result.decision}`
+      );
+    }
+  }
+
+  // Finding 2: Reused child thread C switching from rootTurnId A (accept_for_session) to rootTurnId B (decline) respects B and survives A's interruption
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const unsubRaw = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async (_conn, method, params) => {
+      if (method === "thread/unsubscribe") unsubRaw.push(params.threadId);
+      return { status: "unsubscribed" };
+    };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client._getOrCreateTracker("P", "B", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "P", turnId: "A", item: { type: "subAgentActivity", id: "sa_x", kind: "started", agentThreadId: "C" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "X", status: "completed", items: [] } } });
+
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Y", rootTurnId: "B", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 21,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+
+    // Interrupting A must NOT detach Y or unsubscribe C while B owns Y
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "A", status: "interrupted", items: [] } } });
+    assert.equal(client.turns.get("C:Y").detached, false);
+    assert.equal(unsubRaw.includes("C"), false);
+  }
+
+  // Finding 3: Legacy conversationId on independently bridge-managed child thread C never inherits P's accept_for_session
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    client._getOrCreateTracker("P", "PA", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client._linkChildThread("C", "P", "PA", "subAgentActivity");
+    // Independently bridge-owned turns on C (defer & decline)
+    client._getOrCreateTracker("C", "C1", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client._getOrCreateTracker("C", "C2", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+
+    client._handleServerRequest(client.activeConn, {
+      id: 31,
+      method: "execCommandApproval",
+      params: { conversationId: "C", callId: "call_leg", command: ["ls"], cwd: "/tmp" },
+    });
+    assert.equal(replies.length, 0, "ambiguous independently bridge-owned child must never inherit parent accept_for_session");
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "P", turnId: "PA" })).pendingApprovals.length, 0);
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "C" })).pendingApprovals.length, 1);
+  }
+
+  // Finding 4: Empty availableDecisions: [] blocks auto-replies and manual replies for both command and fileChange
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    for (const method of ["item/commandExecution/requestApproval", "item/fileChange/requestApproval"]) {
+      for (const policy of ["accept_once", "accept_for_session", "decline"]) {
+        assert.equal(client._tryAutoRespond(method, { availableDecisions: [] }, policy), null);
+      }
+      assert.equal(
+        client._tryAutoRespond(method, { availableDecisions: ["decline", "cancel"] }, "accept_for_session"),
+        null
+      );
+      assert.deepEqual(
+        client._tryAutoRespond(method, { availableDecisions: ["accept", "cancel"] }, "decline"),
+        { decision: "cancel" }
+      );
+    }
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {};
+    client.pendingApprovals.set("apr_empty_cmd", {
+      approvalId: "apr_empty_cmd",
+      rpcId: 41,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "T", turnId: "U", availableDecisions: [] },
+      originThreadId: "T",
+      originTurnId: "U",
+      createdAt: Date.now(),
+      conn: client.activeConn,
+    });
+    client.pendingApprovals.set("apr_fc_restricted", {
+      approvalId: "apr_fc_restricted",
+      rpcId: 42,
+      method: "item/fileChange/requestApproval",
+      params: { threadId: "T", turnId: "U", availableDecisions: ["decline", "cancel"] },
+      originThreadId: "T",
+      originTurnId: "U",
+      createdAt: Date.now(),
+      conn: client.activeConn,
+    });
+    await assert.rejects(
+      client.respondToApproval({ approvalId: "apr_empty_cmd", decision: "accept", waitTimeoutMs: 0 }),
+      /not in availableDecisions/i
+    );
+    await assert.rejects(
+      client.respondToApproval({ approvalId: "apr_fc_restricted", decision: "acceptForSession", waitTimeoutMs: 0 }),
+      /not in availableDecisions/i
+    );
+  }
+
+  // Finding 5: Listing, zero-wait ack, and positive wait always agree on the verified owner B (never stale provisional A)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {};
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    let resolveB;
+    client.request = async (method) => {
+      if (method === "thread/resume") return { thread: { id: "P", status: { type: "idle" } } };
+      if (method === "turn/start") return new Promise((r) => (resolveB = r));
+      throw new Error(method);
+    };
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+
+    const runB = client.runTurn({ mode: "resume", threadId: "P", prompt: "B", approvalHandling: "defer", waitTimeoutMs: 500 });
+    while (!resolveB) await new Promise((r) => setImmediate(r));
+
+    client._handleNotification({ method: "thread/started", params: { thread: { id: "C", parentThreadId: "P" } } });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "B", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 51,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "X", command: "pytest" },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "P", turnId: "B", item: { type: "subAgentActivity", id: "sa_b", kind: "started", agentThreadId: "C" } },
+    });
+    resolveB({ turn: { id: "B" } });
+    const pausedB = await runB;
+    assert.equal(pausedB.status, "awaiting_approval");
+    assert.equal(pausedB.turnId, "B");
+    const aprId = pausedB.pendingApprovals[0].approvalId;
+    assert.equal(pausedB.pendingApprovals[0].rootTurnId, "B");
+
+    const listedB = (await executeTool(client, "codex_pending_approvals", { threadId: "P", turnId: "B" })).pendingApprovals;
+    assert.equal(listedB.length, 1);
+    assert.equal(listedB[0].rootTurnId, "B");
+
+    const ack = await executeTool(client, "codex_approval_respond", { approvalId: aprId, decision: "accept", waitTimeoutMs: 0 });
+    assert.equal(ack.rootThreadId, "P");
+    assert.equal(ack.rootTurnId, "B");
+  }
+
+  // Finding 6: Out-of-order rootTurnId before parent turn/start resolves -> interrupting parent cleans up child & approval completely
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const unsubRaw = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {};
+    client._rawRequestOnConn = async (_conn, method, params) => {
+      if (method === "thread/unsubscribe") unsubRaw.push(params.threadId);
+      return { status: "unsubscribed" };
+    };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+      unsubRaw.push(tid);
+    };
+    let resolveP;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "P" } };
+      if (method === "turn/start") return new Promise((r) => (resolveP = r));
+      throw new Error(method);
+    };
+
+    const runP = client.runTurn({ prompt: "P", approvalHandling: "defer", waitTimeoutMs: 50 });
+    while (!resolveP) await new Promise((r) => setImmediate(r));
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 61,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "X", command: "ls" },
+    });
+    resolveP({ turn: { id: "A" } });
+    const paused = await runP;
+    assert.equal(paused.status, "awaiting_approval");
+
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "A", status: "interrupted", items: [] } } });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(client.turns.get("C:X").detached, true);
+    assert.equal(client.hasActiveWork(), false);
+    assert.equal(unsubRaw.includes("C"), true);
+  }
+
+  // Finding 7: Early G turn/started(rootTurnId: A) followed by direct parentThreadId: C & subAgentActivity preserves P -> C -> G
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {};
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+
+    // G arrives with rootTurnId: A BEFORE direct parentage to C arrives
+    client._handleNotification({ method: "turn/started", params: { threadId: "G", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({ method: "thread/started", params: { thread: { id: "G", parentThreadId: "C" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "X", item: { type: "subAgentActivity", id: "sa_g", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 71,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", command: "make" },
+    });
+
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "P", turnId: "A" })).pendingApprovals.length, 1);
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "C", turnId: "X" })).pendingApprovals.length, 1);
+
+    // Interrupting C must retire G's approval and detach G
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "X", status: "interrupted", items: [] } } });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(client.turns.get("G:Y").detached, true);
+  }
+
+  // Finding 8: Synchronous thread/closed right after turn/start RPC response fails tracker immediately & prevents late auto-accept
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+      if (msg.method === "thread/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "T_SYNC" } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          // Deliver turn/start response AND thread/closed back-to-back synchronously before runTurn resumes
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "U_SYNC" } } }));
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "T_SYNC" } }));
+        });
+      }
+    };
+
+    const res = await client.runTurn({ prompt: "sync close", approvalHandling: "accept_once", waitTimeoutMs: 50 });
+    assert.equal(res.status, "failed");
+    assert.match(res.turnError.message, /closed unexpectedly/i);
+    assert.equal(client.hasActiveWork(), false);
+
+    // Subsequent approval on closed turn must NOT auto-accept
+    client._handleServerRequest(conn, {
+      id: 81,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "T_SYNC", turnId: "U_SYNC", command: "echo nope" },
+    });
+    assert.equal(replies.length, 0);
+  }
+
+  // Finding 9: serverRequest/resolved enforces strict RPC ID equality (numeric 7 !== string "7")
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.activeConn = { closed: false, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {};
+    client._handleServerRequest(client.activeConn, {
+      id: 7,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "P", turnId: "U", command: "num 7" },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: "7",
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "P", turnId: "U", command: "str 7" },
+    });
+    assert.equal(client.pendingApprovals.size, 2);
+    client._handleNotification({ method: "serverRequest/resolved", params: { threadId: "P", requestId: 7 } });
+    assert.equal(client.pendingApprovals.size, 1);
+    assert.equal(Array.from(client.pendingApprovals.values())[0].rpcId, "7");
+  }
+
+  // Finding 10: Detached review cleanup (source auxiliary turn linked to reviewThreadId + malformed review/start missing turn.id)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const unsub = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.safeUnsubscribe = async (tid) => {
+      unsub.push(tid);
+      client.subscribedThreads.delete(tid);
+    };
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "SRC" } };
+      if (method === "review/start") {
+        client._handleNotification({ method: "turn/started", params: { threadId: "SRC", turn: { id: "AUX", status: "inProgress" } } });
+        client._handleNotification({ method: "thread/started", params: { thread: { id: "DET", parentThreadId: "SRC" } } });
+        return { reviewThreadId: "DET", turn: { id: "REV_T" } };
+      }
+      throw new Error(method);
+    };
+    await client.runReview({ cwd: "/tmp", waitTimeoutMs: 10 });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "DET", turn: { id: "REV_T", status: "completed", items: [] } } });
+    assert.equal(client.subscribedThreads.size, 0);
+    assert.equal(client.hasActiveWork(), false);
+    assert.equal(unsub.includes("SRC"), true);
+    assert.equal(unsub.includes("DET"), true);
+
+    // Malformed review/start returning reviewThreadId without turn.id must unsubscribe both SRC and D
+    const unsub2 = [];
+    client.safeUnsubscribe = async (tid) => {
+      unsub2.push(tid);
+      client.subscribedThreads.delete(tid);
+    };
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "SRC2" } };
+      if (method === "review/start") return { reviewThreadId: "D_BAD", turn: {} };
+      throw new Error(method);
+    };
+    await assert.rejects(client.runReview({ cwd: "/tmp", waitTimeoutMs: 10 }), /did not return a turn\.id/i);
+    assert.equal(client.subscribedThreads.has("SRC2"), false);
+    assert.equal(client.subscribedThreads.has("D_BAD"), false);
+    assert.equal(unsub2.includes("SRC2"), true);
+    assert.equal(unsub2.includes("D_BAD"), true);
+  }
+
+  // P3: resolvedApprovalHistory is bounded (does not grow without limit)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    for (let i = 0; i < 300; i++) {
+      client._recordResolvedApproval(`apr_hist_${i}`, { resolvedAt: Date.now(), method: "m", resolvedBy: "server" });
+    }
+    assert.ok(client.resolvedApprovalHistory.size <= 200, `Expected <=200 history entries, got ${client.resolvedApprovalHistory.size}`);
+    assert.equal(client.resolvedApprovalHistory.has("apr_hist_0"), false);
+    assert.equal(client.resolvedApprovalHistory.has("apr_hist_299"), true);
+  }
+});
+
+test("round 2 adversarial regressions: 720-permutation child ordering, provisional isolation, sync close races, multi-level without intermediate edge, pre-bind agreement, and bounded close tracking", async () => {
+  const { CodexAppServerClient } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+  const { executeTool } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+  );
+
+  function permutations(arr) {
+    if (arr.length <= 1) return [arr];
+    const out = [];
+    for (let i = 0; i < arr.length; i++) {
+      const rest = arr.slice(0, i).concat(arr.slice(i + 1));
+      for (const p of permutations(rest)) out.push([arr[i], ...p]);
+    }
+    return out;
+  }
+
+  // P1-A (720-permutation sweeps): Child turn/started independently ordered for BOTH thread-only child AND reused child with stale link.parentTurnId=A
+  for (const variant of ["thread_only_child", "reused_child_stale_link"]) {
+    const events = ["resolveA", "resolveB", "startedA", "startedB", "startedChild", "reqChild"];
+    const allOrders = permutations(events);
+    assert.equal(allOrders.length, 720);
+    for (const order of allOrders) {
+      const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+      const replies = [];
+      const starts = [];
+      client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+      client._writeJsonOnConn = (_conn, msg) => {
+        if (msg.method === undefined) replies.push(msg);
+      };
+      client.safeUnsubscribe = async (tid) => {
+        client.subscribedThreads.delete(tid);
+      };
+      client.request = async (method) => {
+        if (method === "thread/resume") return { thread: { id: "P", status: { type: "idle" } } };
+        if (method === "turn/start") return new Promise((r) => starts.push(r));
+        throw new Error(method);
+      };
+
+      const pA = client.runTurn({
+        mode: "resume",
+        threadId: "P",
+        prompt: "A",
+        approvalHandling: "accept_for_session",
+        waitTimeoutMs: 0,
+      });
+      const pB = client.runTurn({
+        mode: "resume",
+        threadId: "P",
+        prompt: "B",
+        approvalHandling: "decline",
+        waitTimeoutMs: 0,
+      });
+      while (starts.length < 2) await new Promise((r) => setImmediate(r));
+
+      if (variant === "thread_only_child") {
+        client._handleNotification({
+          method: "thread/started",
+          params: { thread: { id: "C", parentThreadId: "P" } },
+        });
+      } else {
+        // Reused child with stale thread-level link pointing to A
+        client._linkChildThread("C", "P", "A", "subAgentActivity");
+      }
+
+      for (const ev of order) {
+        if (ev === "resolveA") {
+          starts[0]({ turn: { id: "A" } });
+          await pA;
+        } else if (ev === "resolveB") {
+          starts[1]({ turn: { id: "B" } });
+          await pB;
+        } else if (ev === "startedA") {
+          client._handleNotification({
+            method: "turn/started",
+            params: { threadId: "P", turn: { id: "A", status: "inProgress" } },
+          });
+        } else if (ev === "startedB") {
+          client._handleNotification({
+            method: "turn/started",
+            params: { threadId: "P", turn: { id: "B", status: "inProgress" } },
+          });
+        } else if (ev === "startedChild") {
+          client._handleNotification({
+            method: "turn/started",
+            params: { threadId: "C", turn: { id: "CY", rootTurnId: "B", status: "inProgress" } },
+          });
+        } else if (ev === "reqChild") {
+          client._handleServerRequest(client.activeConn, {
+            id: 707,
+            method: "item/commandExecution/requestApproval",
+            params: { threadId: "C", turnId: "CY", availableDecisions: ["accept", "cancel"] },
+          });
+        }
+      }
+
+      assert.equal(replies.length, 1, `${variant} order=${order.join(",")} should emit 1 reply`);
+      assert.equal(
+        replies[0].result.decision,
+        "cancel",
+        `${variant} order=${order.join(",")} leaked decision=${replies[0].result.decision}`
+      );
+    }
+  }
+
+  // P1-A (legacy callback on reused internal child): sole active child turn with rootTurnId=B overrides stale link.parentTurnId=A
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._getOrCreateTracker("P", "A", "accept_for_session", {
+      fromNotificationOnly: false,
+      bridgeOwned: true,
+    });
+    client._getOrCreateTracker("P", "B", "decline", {
+      fromNotificationOnly: false,
+      bridgeOwned: true,
+    });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "C", turn: { id: "CY", rootTurnId: "B", status: "inProgress" } },
+    });
+
+    client._handleServerRequest(client.activeConn, {
+      id: 708,
+      method: "execCommandApproval",
+      params: { conversationId: "C", callId: "call_reused_leg", command: ["rm", "-rf", "/tmp/x"], cwd: "/tmp" },
+    });
+    assert.equal(replies.length, 1);
+    assert.deepEqual(replies[0].result.decision, { denied: { rejection: "Declined by caller" } });
+  }
+
+  // P1-B: Provisional ownership under A must NEVER migrate to unrelated later start B (and interrupting A detaches C/X & retires its approval)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const unsubRaw = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async (_conn, method, params) => {
+      if (method === "thread/unsubscribe") unsubRaw.push(params.threadId);
+      return { status: "unsubscribed" };
+    };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    let resolveB;
+    let turnStartCall = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "P" } };
+      if (method === "thread/resume") return { thread: { id: "P", status: { type: "active" } } };
+      if (method === "turn/start") {
+        turnStartCall++;
+        if (turnStartCall === 1) return { turn: { id: "A" } };
+        return new Promise((r) => (resolveB = r));
+      }
+      throw new Error(method);
+    };
+
+    const resA = await client.runTurn({ prompt: "A", approvalHandling: "defer", waitTimeoutMs: 0 });
+    assert.equal(resA.turnId, "A");
+    client._handleNotification({
+      method: "thread/started",
+      params: { thread: { id: "C", parentThreadId: "P" } },
+    });
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "C", turn: { id: "CX", status: "inProgress" } },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 709,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "CX", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(client.pendingApprovals.size, 1);
+
+    const runB = client.runTurn({
+      mode: "resume",
+      threadId: "P",
+      prompt: "B",
+      approvalHandling: "accept_for_session",
+      waitTimeoutMs: 0,
+    });
+    while (!resolveB) await new Promise((r) => setImmediate(r));
+
+    // Interrupt A before B's turn/start resolves -> must decline/retire C/X's provisional approval and detach C/X
+    client._handleNotification({
+      method: "turn/completed",
+      params: { threadId: "P", turn: { id: "A", status: "interrupted", items: [] } },
+    });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+    assert.equal(client.turns.get("C:CX").detached, true);
+
+    // Resolving B afterwards must NOT auto-accept anything
+    resolveB({ turn: { id: "B" } });
+    await runB;
+    assert.equal(replies.length, 1);
+  }
+
+  // P1-C: Unexpected thread/closed sync JSON-RPC races (two concurrent resumes + single start with immediate approval)
+  {
+    // Race 1: Two concurrent resumes followed synchronously by thread/closed -> BOTH fail, neither can auto-accept
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    const turnStartIds = [];
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+      if (msg.method === "thread/resume") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "P_CONC_CLOSE", status: { type: "idle" } } } })
+          );
+        });
+      } else if (msg.method === "turn/start") {
+        turnStartIds.push(msg.id);
+        if (turnStartIds.length === 2) {
+          queueMicrotask(() => {
+            client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: turnStartIds[0], result: { turn: { id: "U1" } } }));
+            client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: turnStartIds[1], result: { turn: { id: "U2" } } }));
+            client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "P_CONC_CLOSE" } }));
+          });
+        }
+      }
+    };
+
+    const [r1, r2] = await Promise.all([
+      client.runTurn({ mode: "resume", threadId: "P_CONC_CLOSE", prompt: "1", approvalHandling: "accept_for_session", waitTimeoutMs: 50 }),
+      client.runTurn({ mode: "resume", threadId: "P_CONC_CLOSE", prompt: "2", approvalHandling: "accept_for_session", waitTimeoutMs: 50 }),
+    ]);
+    assert.equal(r1.status, "failed");
+    assert.equal(r2.status, "failed");
+    assert.equal(client.hasActiveWork(), false);
+
+    client._handleServerRequest(conn, {
+      id: 710,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "P_CONC_CLOSE", turnId: "U1", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 0);
+
+    // Race 2: Single start response + thread/closed + requestApproval all delivered synchronously before continuation resumes
+    const client2 = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies2 = [];
+    const conn2 = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client2.activeConn = conn2;
+    client2._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies2.push(msg);
+      if (msg.method === "thread/start") {
+        queueMicrotask(() => {
+          client2._handleStdoutLine(conn2, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "P_SYNC_APR" } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          client2._handleStdoutLine(conn2, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "U_SYNC_APR" } } }));
+          client2._handleStdoutLine(conn2, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "P_SYNC_APR" } }));
+          client2._handleStdoutLine(
+            conn2,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 711,
+              method: "item/commandExecution/requestApproval",
+              params: { threadId: "P_SYNC_APR", turnId: "U_SYNC_APR", availableDecisions: ["accept", "cancel"] },
+            })
+          );
+        });
+      }
+    };
+
+    const res2 = await client2.runTurn({ prompt: "sync apr", approvalHandling: "accept_for_session", waitTimeoutMs: 50 });
+    assert.equal(res2.status, "failed");
+    assert.equal(replies2.length, 0, "post-closure approval arriving synchronously must never auto-accept");
+    assert.equal(client2.pendingApprovals.size, 0);
+    assert.equal(client2.hasActiveWork(), false);
+  }
+
+  // P2-A: Multi-level lineage P/A -> C/X (rootTurnId: A, no direct C->P link) -> G/Y (rootTurnId: A, explicit C/X->G) preserves C:X -> P:A
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    // Note: NO direct C -> P link in parentByChildThread! Only C/X turn with rootTurnId: A.
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } },
+    });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "X", item: { type: "subAgentActivity", id: "sa_cx_g", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "G", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 712,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+
+    const lineage = client._resolveApprovalLineage("G", "Y");
+    assert.deepEqual(
+      lineage.ancestors.map((a) => `${a.threadId}:${a.turnId}`),
+      ["C:X", "P:A"]
+    );
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "C", turnId: "X" })).pendingApprovals.length, 1);
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "P", turnId: "A" })).pendingApprovals.length, 1);
+
+    // Interrupting C/X must detach G/Y and decline/retire G/Y's approval
+    client._handleNotification({
+      method: "turn/completed",
+      params: { threadId: "C", turn: { id: "X", status: "interrupted", items: [] } },
+    });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+    assert.equal(client.turns.get("G:Y").detached, true);
+  }
+
+  // P2-B: Listing, zero-wait ack, and positive-wait respond ALL agree on B BEFORE B's turn/start binds (never fall back to stale provisional A)
+  for (const waitMode of [0, 50]) {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = () => {};
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    let resolveB;
+    client.request = async (method) => {
+      if (method === "thread/resume") return { thread: { id: "P", status: { type: "active" } } };
+      if (method === "turn/start") return new Promise((r) => (resolveB = r));
+      throw new Error(method);
+    };
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._handleNotification({
+      method: "thread/started",
+      params: { thread: { id: "C", parentThreadId: "P" } },
+    });
+    client._handleServerRequest(client.activeConn, {
+      id: 713,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "X", command: "pytest" },
+    });
+
+    // Start B (do NOT resolve B yet), then establish explicit B lineage
+    const runB = client.runTurn({
+      mode: "resume",
+      threadId: "P",
+      prompt: "B",
+      approvalHandling: "defer",
+      waitTimeoutMs: 0,
+    });
+    while (!resolveB) await new Promise((r) => setImmediate(r));
+
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "C", turn: { id: "X", rootTurnId: "B", status: "inProgress" } },
+    });
+
+    const listedAll = (await executeTool(client, "codex_pending_approvals", {})).pendingApprovals;
+    assert.equal(listedAll.length, 1);
+    assert.equal(listedAll[0].rootThreadId, "P");
+    assert.equal(listedAll[0].rootTurnId, "B");
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "P", turnId: "A" })).pendingApprovals.length, 0);
+
+    const resp = await executeTool(client, "codex_approval_respond", {
+      approvalId: listedAll[0].approvalId,
+      decision: "accept",
+      waitTimeoutMs: waitMode,
+    });
+    assert.equal(resp.resolved, true);
+    assert.equal(resp.rootThreadId, "P");
+    assert.equal(resp.rootTurnId, "B");
+
+    resolveB({ turn: { id: "B" } });
+    await runB;
+  }
+
+  // P2-C: Detached review sync thread/closed settles immediately; expected close on unsubscribed internal child retires newly arrived approval
+  {
+    // Subcase 1: Detached review/start + synchronous thread/closed on detached thread D
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === "thread/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "SRC_REV" } } }));
+        });
+      } else if (msg.method === "review/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { reviewThreadId: "DET_REV_CLOSED", turn: { id: "REV_T1" } } })
+          );
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "DET_REV_CLOSED" } })
+          );
+        });
+      }
+    };
+
+    const revRes = await client.runReview({ cwd: "/tmp", waitTimeoutMs: 50 });
+    assert.equal(revRes.status, "failed");
+    assert.match(revRes.turnError.message, /closed unexpectedly/i);
+    assert.equal(client.subscribedThreads.size, 0);
+    assert.equal(client.hasActiveWork(), false);
+
+    // Subcase 2: Expected close on unsubscribed internal child detaches late tracker AND retires newly arrived approval
+    const client2 = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client2.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client2._writeJsonOnConn = () => {};
+    client2.expectedThreadCloses.set("C_EXP", 1);
+    client2.internalChildThreads.add("C_EXP");
+    client2._handleNotification({
+      method: "turn/started",
+      params: { threadId: "C_EXP", turn: { id: "CX_LATE", status: "inProgress" } },
+    });
+    client2._handleServerRequest(client2.activeConn, {
+      id: 714,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C_EXP", turnId: "CX_LATE", command: "ls" },
+    });
+    assert.equal(client2.hasActiveWork(), true);
+
+    client2._handleNotification({ method: "thread/closed", params: { threadId: "C_EXP" } });
+    assert.equal(client2.turns.get("C_EXP:CX_LATE").detached, true);
+    assert.equal(client2.pendingApprovals.size, 0);
+    assert.equal(client2.hasActiveWork(), false);
+  }
+
+  // P3: Close tracking retains zero unbounded state after 300 completed/unsubscribed/closed threads or 300 unexpected closes
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+      client.expectedThreadCloses.set(tid, 1);
+    };
+    for (let i = 0; i < 300; i++) {
+      const tid = `thr_bound_${i}`;
+      client._markThreadSubscribed(tid);
+      client._getOrCreateTracker(tid, `turn_${i}`, "defer", { fromNotificationOnly: false, bridgeOwned: true });
+      client._handleNotification({ method: "turn/completed", params: { threadId: tid, turn: { id: `turn_${i}`, status: "completed", items: [] } } });
+      client._handleNotification({ method: "thread/closed", params: { threadId: tid } });
+    }
+    assert.equal(client.inFlightTurnStartsByThread.size, 0);
+    assert.equal(client.inFlightReviewStarts.size, 0);
+    assert.ok(client.turns.size <= 50, `Expected <=50 retained terminal turns, got ${client.turns.size}`);
+
+    for (let i = 0; i < 300; i++) {
+      client._handleNotification({ method: "thread/closed", params: { threadId: `thr_unexp_bound_${i}` } });
+    }
+    assert.equal(client.inFlightTurnStartsByThread.size, 0);
+    assert.equal(client.inFlightReviewStarts.size, 0);
+  }
+});
+
+test("round 3 structural regressions: latched ambiguity across sibling exit, provisional pin vs subsequent delegation, reused grandchild root attribution, closed resumed child isolation, 60 unrelated closes eviction immunity, and pre-terminal late approval retirement", async () => {
+  const { CodexAppServerClient } = await import(
+    pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href
+  );
+
+  // R3-1: Ambiguous child approval queued while A (accept) and B (decline) coexist must NOT acquire A's policy after B exits
+  for (const variant of ["thread_only", "stale_link"]) {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client._getOrCreateTracker("P", "B", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+
+    if (variant === "thread_only") {
+      client._handleNotification({ method: "thread/started", params: { thread: { id: "C", parentThreadId: "P" } } });
+    } else {
+      client._linkChildThread("C", "P", "A", "subAgentActivity");
+    }
+
+    client._handleServerRequest(client.activeConn, {
+      id: 801,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "CX", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 0);
+
+    // Interrupt B so only A remains active, then deliver delayed turn/started(A) before C/X(rootTurnId: B)
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "B", status: "interrupted", items: [] } } });
+    client._handleNotification({ method: "turn/started", params: { threadId: "P", turn: { id: "A", status: "inProgress" } } });
+    assert.equal(replies.length, 0, `${variant}: ambiguous approval must not adopt surviving A's accept policy`);
+
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "CX", rootTurnId: "B", status: "inProgress" } } });
+    assert.equal(replies.length, 0, `${variant}: terminal B must never authorize auto-accept`);
+  }
+
+  // R3-2: Provisional approval under P:A must NOT migrate when P:B later delegates to C via subAgentActivity
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    let resolveB;
+    let turnStartSeq = 0;
+    client.request = async (method) => {
+      if (method === "thread/start") return { thread: { id: "P" } };
+      if (method === "thread/resume") return { thread: { id: "P", status: { type: "active" } } };
+      if (method === "turn/start") {
+        if (++turnStartSeq === 1) return { turn: { id: "A" } };
+        return new Promise((r) => (resolveB = r));
+      }
+      throw new Error(method);
+    };
+
+    await client.runTurn({ prompt: "A", approvalHandling: "defer", waitTimeoutMs: 0 });
+    client._handleNotification({ method: "thread/started", params: { thread: { id: "C", parentThreadId: "P" } } });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "CX", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 802,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "CX", availableDecisions: ["accept", "cancel"] },
+    });
+
+    const runB = client.runTurn({ mode: "resume", threadId: "P", prompt: "B", approvalHandling: "accept_for_session", waitTimeoutMs: 0 });
+    while (!resolveB) await new Promise((r) => setImmediate(r));
+
+    // B delegates to C for a distinct task C/Y while C/X is still provisionally owned by A
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "P", turnId: "B", item: { type: "subAgentActivity", id: "sa_b_re", kind: "started", agentThreadId: "C" } },
+    });
+
+    // Interrupt A -> must retire/decline C/X and detach C/X
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "A", status: "interrupted", items: [] } } });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+    assert.equal(client.turns.get("C:CX").detached, true);
+
+    resolveB({ turn: { id: "B" } });
+    await runB;
+    assert.equal(replies.length, 1);
+  }
+
+  // R3-3: Reused grandchild G with explicit rootTurnId=B resolves through C:Z -> P:B (never stale C:X -> P:A) even without direct C -> P edge
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client._getOrCreateTracker("P", "B", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+
+    // No direct C -> P edge; C has both C/X (root A) and C/Z (root B); G has stale link G -> C/X
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Z", rootTurnId: "B", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "X", item: { type: "subAgentActivity", id: "sa_cx_g", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "G", turn: { id: "Y", rootTurnId: "B", status: "inProgress" } } });
+
+    const lineage = client._resolveApprovalLineage("G", "Y");
+    assert.deepEqual(
+      lineage.ancestors.map((a) => `${a.threadId}:${a.turnId}`),
+      ["C:Z", "P:B"]
+    );
+
+    client._handleServerRequest(client.activeConn, {
+      id: 803,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+  }
+
+  // R3-4: Closed independently resumed child C (decline) must NEVER inherit parent P/A's accept_for_session
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+      if (msg.method === "thread/resume") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "C", status: { type: "idle" } } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "C_TURN" } } }));
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "C" } }));
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 804,
+              method: "item/commandExecution/requestApproval",
+              params: { threadId: "C", turnId: "C_TURN", availableDecisions: ["accept", "cancel"] },
+            })
+          );
+        });
+      }
+    };
+
+    const res = await client.runTurn({ mode: "resume", threadId: "C", prompt: "child", approvalHandling: "decline", waitTimeoutMs: 50 });
+    assert.equal(res.status, "failed");
+    assert.equal(replies.length, 0, "closed resumed child must never inherit parent accept_for_session");
+    assert.equal(client.pendingApprovals.size, 0);
+  }
+
+  // R3-5: 60 unrelated unexpected thread/closed events before runTurn resumes must NOT evict P's unexpected closure
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+      if (msg.method === "thread/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "P_NO_EVICT" } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "U_NO_EVICT" } } }));
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "P_NO_EVICT" } }));
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 805,
+              method: "item/commandExecution/requestApproval",
+              params: { threadId: "P_NO_EVICT", turnId: "U_NO_EVICT", availableDecisions: ["accept", "cancel"] },
+            })
+          );
+          for (let i = 0; i < 60; i++) {
+            client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: `UNREL_${i}` } }));
+          }
+        });
+      }
+    };
+
+    const res = await client.runTurn({ prompt: "no evict", approvalHandling: "accept_for_session", waitTimeoutMs: 50 });
+    assert.equal(res.status, "failed");
+    assert.equal(replies.length, 0);
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(client.hasActiveWork(), false);
+  }
+
+  // R3-6: Earlier turn/started before synchronous response/close/approval still retires late approval for BOTH runTurn and detached runReview
+  {
+    // Ordinary turn
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+      if (msg.method === "thread/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "P_PRE_TERM" } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "P_PRE_TERM", turn: { id: "U_PRE_TERM", status: "inProgress" } } }));
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "U_PRE_TERM" } } }));
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "P_PRE_TERM" } }));
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 806,
+              method: "item/commandExecution/requestApproval",
+              params: { threadId: "P_PRE_TERM", turnId: "U_PRE_TERM", availableDecisions: ["accept", "cancel"] },
+            })
+          );
+        });
+      }
+    };
+
+    const res = await client.runTurn({ prompt: "pre-term", approvalHandling: "accept_for_session", waitTimeoutMs: 50 });
+    assert.equal(res.status, "failed");
+    assert.equal(replies.length, 0);
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(client.hasActiveWork(), false);
+
+    // Detached review
+    const client2 = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const conn2 = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client2.activeConn = conn2;
+    client2.safeUnsubscribe = async (tid) => {
+      client2.subscribedThreads.delete(tid);
+    };
+    client2._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === "thread/start") {
+        queueMicrotask(() => {
+          client2._handleStdoutLine(conn2, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "SRC_PRE_TERM" } } }));
+        });
+      } else if (msg.method === "review/start") {
+        queueMicrotask(() => {
+          client2._handleStdoutLine(conn2, JSON.stringify({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "DET_PRE_TERM", turn: { id: "REV_PRE_TERM", status: "inProgress" } } }));
+          client2._handleStdoutLine(conn2, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { reviewThreadId: "DET_PRE_TERM", turn: { id: "REV_PRE_TERM" } } }));
+          client2._handleStdoutLine(conn2, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "DET_PRE_TERM" } }));
+          client2._handleStdoutLine(
+            conn2,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 807,
+              method: "item/commandExecution/requestApproval",
+              params: { threadId: "DET_PRE_TERM", turnId: "REV_PRE_TERM", availableDecisions: ["accept", "cancel"] },
+            })
+          );
+        });
+      }
+    };
+
+    const revRes = await client2.runReview({ cwd: "/tmp", waitTimeoutMs: 50 });
+    assert.equal(revRes.status, "failed");
+    assert.equal(client2.pendingApprovals.size, 0);
+    assert.equal(client2.subscribedThreads.size, 0);
+    assert.equal(client2.hasActiveWork(), false);
+  }
+
+  // R4-1: Concurrent resume of child C (accept_for_session) must NOT hide existing C/X(root:A) from A's cleanup or auto-accept C/X
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    let resolveChildResume;
+    client.request = async (method) => {
+      if (method === "thread/resume") return { thread: { id: "C", status: { type: "active" } } };
+      if (method === "turn/start") return new Promise((r) => (resolveChildResume = r));
+      throw new Error(method);
+    };
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 808,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "X", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(client.pendingApprovals.size, 1);
+
+    // Independently resume C with accept_for_session while C/X is still pending under P/A
+    const runC = client.runTurn({ mode: "resume", threadId: "C", prompt: "own", approvalHandling: "accept_for_session", waitTimeoutMs: 0 });
+    while (!resolveChildResume) await new Promise((r) => setImmediate(r));
+
+    // Even before A is interrupted, turn/started(C/Y) must NEVER let C's in-flight accept_for_session accept C/X!
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Y", status: "inProgress" } } });
+    assert.equal(replies.length, 0);
+
+    // Interrupting A must still detach C/X and decline/retire C/X's approval (without breaking C's resume)
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "A", status: "interrupted", items: [] } } });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+    assert.equal(client.turns.get("C:X").detached, true);
+
+    resolveChildResume({ turn: { id: "Y" } });
+    await runC;
+    assert.equal(replies.length, 1);
+  }
+
+  // R4-2: Completed intermediate C/X(root:A) must NOT displace live explicit delegation C/Z(root:null) -> G for G/Y(root:A)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    const { executeTool } = await import(
+      pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+    );
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "X", status: "completed", items: [] } } });
+
+    // Live C/Z without rootTurnId explicitly delegates to G
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Z", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "Z", item: { type: "subAgentActivity", id: "sa_cz_g", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "G", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 809,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+
+    const lineage = client._resolveApprovalLineage("G", "Y");
+    assert.deepEqual(
+      lineage.ancestors.map((a) => `${a.threadId}:${a.turnId}`),
+      ["C:Z", "P:A"]
+    );
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "C", turnId: "Z" })).pendingApprovals.length, 1);
+
+    // Interrupting C/Z must detach G/Y and decline/retire G/Y's approval
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "Z", status: "interrupted", items: [] } } });
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+    assert.equal(client.turns.get("G:Y").detached, true);
+  }
+
+  // R4-3: Provisional C/X tracker & approval stay jointly pinned to P:A when P:B delegates to C for C/Y(root:B) and B is interrupted
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._handleNotification({ method: "thread/started", params: { thread: { id: "C", parentThreadId: "P" } } });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 810,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "X", availableDecisions: ["accept", "cancel"] },
+    });
+
+    // B delegates to C for distinct C/Y(root:B), then B is interrupted
+    client._getOrCreateTracker("P", "B", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "P", turnId: "B", item: { type: "subAgentActivity", id: "sa_pb_c", kind: "started", agentThreadId: "C" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Y", rootTurnId: "B", status: "inProgress" } } });
+
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "B", status: "interrupted", items: [] } } });
+    assert.equal(client.turns.get("C:Y").detached, true, "B's child C/Y must be detached when B is interrupted");
+    assert.equal(client.turns.get("C:X").detached, false, "A's provisional child C/X must remain attached when B is interrupted");
+    assert.equal(client.pendingApprovals.size, 1, "A's provisional approval must remain pending when B is interrupted");
+    assert.equal(replies.length, 0);
+
+    // Now interrupting A detaches C/X and declines/retires C/X's approval
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "A", status: "interrupted", items: [] } } });
+    assert.equal(client.turns.get("C:X").detached, true);
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+  }
+
+  // R5-1: Child message delta after B exits must NOT stamp a tracker pin that bypasses latched requiresExactOwner ambiguity
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client._getOrCreateTracker("P", "B", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._handleNotification({ method: "thread/started", params: { thread: { id: "C", parentThreadId: "P" } } });
+
+    // Queue C/X while A and B coexist -> latches requiresExactOwner=true
+    client._handleServerRequest(client.activeConn, {
+      id: 811,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "CX", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 0);
+
+    // Interrupt B, then deliver message delta creating C:CX before turn/started(C:CX, root:B)
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "B", status: "interrupted", items: [] } } });
+    client._handleNotification({ method: "item/agentMessage/delta", params: { threadId: "C", turnId: "CX", itemId: "m1", delta: "hi" } });
+    client._handleNotification({ method: "turn/started", params: { threadId: "P", turn: { id: "A", status: "inProgress" } } });
+    assert.equal(replies.length, 0, "newly created tracker must not pin surviving A and bypass requiresExactOwner");
+
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "CX", rootTurnId: "B", status: "inProgress" } } });
+    assert.equal(replies.length, 0);
+  }
+
+  // R5-2: Independently resumed child C (decline) receiving synchronous turn/started(C/Y, rootTurnId:A) + approval (with or without close) must NEVER inherit P/A's accept
+  for (const withClose of [false, true]) {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+      if (msg.method === "thread/resume") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "C", status: { type: "idle" } } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "Y" } } }));
+          if (withClose) {
+            client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "C" } }));
+          }
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "C", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } } }));
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 812,
+              method: "item/commandExecution/requestApproval",
+              params: { threadId: "C", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+            })
+          );
+        });
+      }
+    };
+
+    const res = await client.runTurn({ mode: "resume", threadId: "C", prompt: "own", approvalHandling: "decline", waitTimeoutMs: 20 });
+    if (withClose) {
+      assert.equal(res.status, "failed");
+      assert.equal(replies.length, 0);
+      assert.equal(client.pendingApprovals.size, 0);
+    } else {
+      assert.equal(replies.length, 1);
+      assert.equal(replies[0].result.decision, "cancel", "resumed child with decline must apply decline, never parent accept");
+    }
+  }
+
+  // R5-3: Stale terminal intermediate C/X (ownerTurnKey:P:A, no rootTurnId) must NOT override live C/Z(root:B) for G/Y(root:B)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+    // C/X starts under P:A with no rootTurnId (gets exact ownerTurnKey: "P:A") and spawns G
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "X", item: { type: "subAgentActivity", id: "sa_cx_g2", kind: "started", agentThreadId: "G" } },
+    });
+
+    // B starts on P, C/Z runs under B and delegates to G before C/X completes, then C/X completes
+    client._getOrCreateTracker("P", "B", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Z", rootTurnId: "B", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "Z", item: { type: "subAgentActivity", id: "sa_cz_g2", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "X", status: "completed", items: [] } } });
+
+    // G/Y arrives with rootTurnId: B -> must resolve C:Z -> P:B (never terminal C:X -> P:B)
+    client._handleNotification({ method: "turn/started", params: { threadId: "G", turn: { id: "Y", rootTurnId: "B", status: "inProgress" } } });
+    const lineage = client._resolveApprovalLineage("G", "Y");
+    assert.deepEqual(
+      lineage.ancestors.map((a) => `${a.threadId}:${a.turnId}`),
+      ["C:Z", "P:B"]
+    );
+
+    client._handleServerRequest(client.activeConn, {
+      id: 813,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+
+    // Interrupting C/Z detaches G/Y
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "Z", status: "interrupted", items: [] } } });
+    assert.equal(client.turns.get("G:Y").detached, true);
+  }
+
+  // R6-1: Delayed turn/started(C/X, root:A) arriving during concurrent resume of C (accept_for_session) must NOT hijack C/X's existing P:A approval
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    let resolveChildResume;
+    client.request = async (method) => {
+      if (method === "thread/resume") return { thread: { id: "C", status: { type: "active" } } };
+      if (method === "turn/start") return new Promise((r) => (resolveChildResume = r));
+      throw new Error(method);
+    };
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+    // Queue C/X approval BEFORE C/X tracker exists
+    client._handleServerRequest(client.activeConn, {
+      id: 814,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "C", turnId: "X", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(client.pendingApprovals.size, 1);
+
+    // Independently resume C with accept_for_session, then deliver delayed turn/started(C/X, root:A)
+    const runC = client.runTurn({ mode: "resume", threadId: "C", prompt: "own", approvalHandling: "accept_for_session", waitTimeoutMs: 0 });
+    while (!resolveChildResume) await new Promise((r) => setImmediate(r));
+
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    assert.equal(replies.length, 0, "delayed turn/started for existing P:A-owned approval must not auto-accept under C's resume");
+
+    // Interrupting A must detach C/X and decline/retire C/X's approval
+    client._handleNotification({ method: "turn/completed", params: { threadId: "P", turn: { id: "A", status: "interrupted", items: [] } } });
+    assert.equal(client.turns.get("C:X").detached, true);
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+
+    resolveChildResume({ turn: { id: "Y" } });
+    await runC;
+  }
+
+  // R6-2: Legacy conversationId-only callback on resumed child C (decline) after turn/started(C/Y, root:A) (with and without sync close) must NEVER inherit P/A's accept
+  for (const withClose of [false, true]) {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+      if (msg.method === "thread/resume") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "C", status: { type: "idle" } } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "Y" } } }));
+          if (withClose) {
+            client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "thread/closed", params: { threadId: "C" } }));
+          }
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "C", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } } }));
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 815,
+              method: "execCommandApproval",
+              params: { conversationId: "C", callId: "call_leg_r6", command: ["ls"], cwd: "/tmp" },
+            })
+          );
+        });
+      }
+    };
+
+    const res = await client.runTurn({ mode: "resume", threadId: "C", prompt: "own", approvalHandling: "decline", waitTimeoutMs: 20 });
+    if (withClose) {
+      assert.equal(res.status, "failed");
+      assert.equal(replies.length, 0);
+      assert.equal(client.pendingApprovals.size, 0);
+    } else {
+      assert.equal(replies.length, 1);
+      assert.deepEqual(replies[0].result.decision, { denied: { rejection: "Declined by caller" } });
+    }
+  }
+
+  // R6-3: Same-root sibling C/Z(root:A) must NOT steal interrupted C/X(root:A)'s explicitly delegated grandchild G/Y(root:A)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+
+    client._getOrCreateTracker("P", "A", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Z", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "X", item: { type: "subAgentActivity", id: "sa_cx_g3", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "G", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 816,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+
+    // Interrupt C/X while same-root sibling C/Z is still active -> G/Y must be detached and its approval cancelled
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "X", status: "interrupted", items: [] } } });
+    assert.equal(client.turns.get("G:Y").detached, true);
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+  }
+
+  // R7-1: C/X(root:A) arriving during thread/resume (before turn/start) must NOT be stamped startedDuringBridgeStart or let legacy callback accept under C's resume
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client.safeUnsubscribe = async (tid) => {
+      client.subscribedThreads.delete(tid);
+    };
+    let resolveResume;
+    let resolveTurnStart;
+    client.request = async (method) => {
+      if (method === "thread/resume") return new Promise((r) => (resolveResume = r));
+      if (method === "turn/start") return new Promise((r) => (resolveTurnStart = r));
+      throw new Error(method);
+    };
+
+    client._getOrCreateTracker("P", "A", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+
+    // Begin independent resume on C with accept_for_session (awaiting thread/resume, BEFORE turn/start!)
+    const runC = client.runTurn({
+      mode: "resume",
+      threadId: "C",
+      prompt: "own",
+      approvalHandling: "accept_for_session",
+      waitTimeoutMs: 0,
+    });
+    while (!resolveResume) await new Promise((r) => setImmediate(r));
+
+    // Deliver C/X(root:A) during thread/resume (before turn/start is sent!)
+    client._handleNotification({
+      method: "turn/started",
+      params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } },
+    });
+    assert.equal(client.turns.get("C:X").startedDuringBridgeStart, false);
+
+    // Finish thread/resume so turn/start is now in flight with accept_for_session
+    resolveResume({ thread: { id: "C", status: { type: "active" } } });
+    while (!resolveTurnStart) await new Promise((r) => setImmediate(r));
+
+    // Legacy conversationId-only callback arrives -> must respect P/A's decline, NEVER C's accept_for_session!
+    client._handleServerRequest(client.activeConn, {
+      id: 817,
+      method: "execCommandApproval",
+      params: { conversationId: "C", callId: "call_r7_1", command: ["ls"], cwd: "/tmp" },
+    });
+    assert.equal(replies.length, 1);
+    assert.deepEqual(replies[0].result.decision, { denied: { rejection: "Declined by caller" } });
+
+    resolveTurnStart({ turn: { id: "Y" } });
+    await runC;
+  }
+
+  // R7-2: Same-root C/Z explicitly delegating to G before C/X completes -> G/Y(root:A) routes through live C:Z -> P:A (not stale terminal C:X)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+    const { executeTool } = await import(
+      pathToFileURL(path.join(PLUGIN_DIR, "server", "tools.mjs")).href
+    );
+
+    client._getOrCreateTracker("P", "A", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "X", item: { type: "subAgentActivity", id: "sa_r7_x", kind: "started", agentThreadId: "G" } },
+    });
+    // C/Z under same root A explicitly delegates to G BEFORE C/X completes
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Z", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "Z", item: { type: "subAgentActivity", id: "sa_r7_z", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "X", status: "completed", items: [] } } });
+
+    // Now G/Y(root:A) arrives -> must resolve C:Z -> P:A and auto-cancel under P/A's decline
+    client._handleNotification({ method: "turn/started", params: { threadId: "G", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } } });
+    const lineage = client._resolveApprovalLineage("G", "Y");
+    assert.deepEqual(
+      lineage.ancestors.map((a) => `${a.threadId}:${a.turnId}`),
+      ["C:Z", "P:A"]
+    );
+    client._handleServerRequest(client.activeConn, {
+      id: 818,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+
+    // Also verify humanCommand (manual pending) appears under C:Z scope
+    client._handleServerRequest(client.activeConn, {
+      id: 819,
+      method: "item/commandExecution/requestApproval",
+      params: { kind: "humanCommand", threadId: "G", turnId: "Y", availableDecisions: ["accept"] },
+    });
+    assert.equal((await executeTool(client, "codex_pending_approvals", { threadId: "C", turnId: "Z" })).pendingApprovals.length, 1);
+  }
+
+  // R8-1: Later same-root delegation C/Z -> G must NOT retroactively re-authorize G/Y already pinned to bridge-owned C/X (defer)
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    client.activeConn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client._writeJsonOnConn = (_conn, msg) => {
+      if (msg.method === undefined) replies.push(msg);
+    };
+    client._rawRequestOnConn = async () => ({ status: "unsubscribed" });
+
+    client._getOrCreateTracker("P", "A", "accept_for_session", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+    // Independently bridge-owned C/X with defer delegates to G
+    client._getOrCreateTracker("C", "X", "defer", { fromNotificationOnly: false, bridgeOwned: true });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "X", item: { type: "subAgentActivity", id: "sa_r8_x", kind: "started", agentThreadId: "G" } },
+    });
+    client._handleNotification({ method: "turn/started", params: { threadId: "G", turn: { id: "Y", rootTurnId: "A", status: "inProgress" } } });
+    client._handleServerRequest(client.activeConn, {
+      id: 820,
+      method: "item/commandExecution/requestApproval",
+      params: { threadId: "G", turnId: "Y", availableDecisions: ["accept", "cancel"] },
+    });
+    assert.equal(replies.length, 0);
+    assert.equal(client.pendingApprovals.size, 1);
+
+    // Same-root non-bridgeOwned C/Z delegates to G later -> must NOT move existing G/Y approval to C:Z -> P:A!
+    client._handleNotification({ method: "turn/started", params: { threadId: "C", turn: { id: "Z", rootTurnId: "A", status: "inProgress" } } });
+    client._handleNotification({
+      method: "item/completed",
+      params: { threadId: "C", turnId: "Z", item: { type: "subAgentActivity", id: "sa_r8_z", kind: "started", agentThreadId: "G" } },
+    });
+    assert.equal(replies.length, 0, "later C/Z delegation must not retroactively accept G/Y pinned to C:X");
+    assert.equal(client.pendingApprovals.size, 1);
+
+    // Interrupting C/X must still detach G/Y and cancel its approval
+    client._handleNotification({ method: "turn/completed", params: { threadId: "C", turn: { id: "X", status: "interrupted", items: [] } } });
+    assert.equal(client.turns.get("G:Y").detached, true);
+    assert.equal(client.pendingApprovals.size, 0);
+    assert.equal(replies.length, 1);
+    assert.equal(replies[0].result.decision, "cancel");
+  }
+
+  // R8-2: Microtask-delivered C/X(root:A) between request("turn/start") entry and actual wire write must NOT be stamped startedDuringBridgeStart
+  {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const wireOrder = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._getOrCreateTracker("P", "A", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+
+    let turnStartId = null;
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) {
+        replies.push(msg);
+        return;
+      }
+      wireOrder.push(msg.method);
+      if (msg.method === "thread/resume") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "C", status: { type: "idle" } } } }));
+          // Deliver C/X(root:A) in the microtask between thread/resume resolution and turn/start wire write
+          queueMicrotask(() => {
+            wireOrder.push("X");
+            client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", method: "turn/started", params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } } }));
+          });
+        });
+      } else if (msg.method === "turn/start") {
+        turnStartId = msg.id;
+        queueMicrotask(() => {
+          client._handleStdoutLine(
+            conn,
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: 821,
+              method: "execCommandApproval",
+              params: { conversationId: "C", callId: "call_r8_2", command: ["ls"], cwd: "/tmp" },
+            })
+          );
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: turnStartId, result: { turn: { id: "Y" } } }));
+        });
+      }
+    };
+
+    await client.runTurn({
+      mode: "resume",
+      threadId: "C",
+      prompt: "own",
+      approvalHandling: "accept_for_session",
+      waitTimeoutMs: 10,
+    });
+    assert.deepEqual(wireOrder, ["thread/resume", "X", "turn/start"]);
+    assert.equal(client.turns.get("C:X").startedDuringBridgeStart, false);
+    assert.equal(replies.length, 1);
+    assert.deepEqual(replies[0].result.decision, { denied: { rejection: "Declined by caller" } });
+  }
+
+  // R9-1: Both command and legacy approvals arriving in the readyForTurnStart=true, turnStartSent=false interval must NEVER receive pre-dispatch accept
+  for (const legacy of [false, true]) {
+    const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+    const replies = [];
+    const conn = { closed: false, serverInfo: {}, pendingRequests: new Map() };
+    client.activeConn = conn;
+    client._getOrCreateTracker("P", "A", "decline", { fromNotificationOnly: false, bridgeOwned: true });
+    client.subscribedThreads.add("P");
+    client._linkChildThread("C", "P", "A", "subAgentActivity");
+
+    let injectedPreDispatch = false;
+    const origEnsure = client.ensureConnected.bind(client);
+    client.ensureConnected = async () => {
+      const res = await origEnsure();
+      const states = client.inFlightTurnStartsByThread.get("C");
+      const activeState = states ? states.values().next().value : null;
+      if (!injectedPreDispatch && activeState?.readyForTurnStart && !activeState.turnStartSent) {
+        injectedPreDispatch = true;
+        // Approval arrives BEFORE turn/started(C/X, root:A) and BEFORE turn/start is written to the wire
+        client._handleStdoutLine(
+          conn,
+          JSON.stringify(
+            legacy
+              ? {
+                  jsonrpc: "2.0",
+                  id: 822,
+                  method: "execCommandApproval",
+                  params: { conversationId: "C", callId: "call_r9_leg", command: ["ls"], cwd: "/tmp" },
+                }
+              : {
+                  jsonrpc: "2.0",
+                  id: 822,
+                  method: "item/commandExecution/requestApproval",
+                  params: { threadId: "C", turnId: "X", availableDecisions: ["accept", "cancel"] },
+                }
+          )
+        );
+        assert.equal(replies.length, 0, `legacy=${legacy}: must not emit pre-dispatch accept before turn/start hits the wire`);
+        client._handleStdoutLine(
+          conn,
+          JSON.stringify({
+            jsonrpc: "2.0",
+            method: "turn/started",
+            params: { threadId: "C", turn: { id: "X", rootTurnId: "A", status: "inProgress" } },
+          })
+        );
+      }
+      return res;
+    };
+
+    client._writeJsonOnConn = (_c, msg) => {
+      if (msg.method === undefined) {
+        replies.push(msg);
+        return;
+      }
+      if (msg.method === "thread/resume") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { thread: { id: "C", status: { type: "idle" } } } }));
+        });
+      } else if (msg.method === "turn/start") {
+        queueMicrotask(() => {
+          client._handleStdoutLine(conn, JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { turn: { id: "Y" } } }));
+        });
+      }
+    };
+
+    await client.runTurn({
+      mode: "resume",
+      threadId: "C",
+      prompt: "own",
+      approvalHandling: "accept_for_session",
+      waitTimeoutMs: 10,
+    });
+    assert.equal(injectedPreDispatch, true);
+    assert.equal(replies.length, 1);
+    if (legacy) {
+      assert.deepEqual(replies[0].result.decision, { denied: { rejection: "Declined by caller" } });
+    } else {
+      assert.equal(replies[0].result.decision, "cancel");
+    }
+  }
+});

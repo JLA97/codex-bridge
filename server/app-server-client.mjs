@@ -4,6 +4,7 @@ import path from "node:path";
 import readline from "node:readline";
 
 const MAX_RETAINED_TERMINAL_TURNS = 50;
+const MAX_RETAINED_APPROVAL_HISTORY = 200;
 const TERMINAL_TURN_TTL_MS = 30 * 60 * 1000;
 export const MAX_WAIT_TIMEOUT_MS = 120_000;
 export const BUILTIN_DEFAULT_WAIT_TIMEOUT_MS = MAX_WAIT_TIMEOUT_MS;
@@ -69,6 +70,7 @@ export const DEFAULT_WAIT_TIMEOUTS = Object.freeze({
 
 const VALID_DECISIONS = new Set(["accept", "acceptForSession", "decline", "cancel"]);
 const HUMAN_COMMAND_DECISIONS = new Set(["accept", "decline", "cancel"]);
+const TERMINAL_TURN_STATUSES = new Set(["completed", "failed", "interrupted"]);
 const SANDBOX_MODE_TO_POLICY_TYPE = Object.freeze(
   Object.assign(Object.create(null), {
     "read-only": "readOnly",
@@ -527,6 +529,21 @@ export function normalizeThreadTokenUsage(raw) {
   };
 }
 
+function normalizeThreadIdFromParams(params) {
+  if (!params || typeof params !== "object") return null;
+  if (typeof params.threadId === "string" && params.threadId) return params.threadId;
+  if (typeof params.conversationId === "string" && params.conversationId) {
+    return params.conversationId;
+  }
+  return null;
+}
+
+function normalizeTurnIdFromParams(params) {
+  if (!params || typeof params !== "object") return null;
+  if (typeof params.turnId === "string" && params.turnId) return params.turnId;
+  return null;
+}
+
 class TurnTracker {
   constructor({
     threadId,
@@ -534,14 +551,28 @@ class TurnTracker {
     approvalHandling = "defer",
     isReviewTurn = false,
     fromNotificationOnly = false,
+    bridgeOwned = false,
+    rootTurnId = null,
+    ephemeral = false,
+    conn = null,
   }) {
     this.threadId = threadId;
     this.turnId = turnId;
     this.approvalHandling = approvalHandling;
     this.isReviewTurn = Boolean(isReviewTurn);
     this.hasReviewMode = false;
+    this.linkedChildThreads = new Set();
     this.fromNotificationOnly = Boolean(fromNotificationOnly);
+    this.bridgeOwned = Boolean(bridgeOwned);
     this.policyLocked = false;
+    this.rootTurnId = typeof rootTurnId === "string" && rootTurnId ? rootTurnId : null;
+    this.ownerTurnKey = null;
+    this.ownerExact = false;
+    this.startedDuringBridgeStart = false;
+    this.ephemeral = Boolean(ephemeral);
+    this.detached = false;
+    this.detachedAtWallMs = null;
+    this.conn = conn;
     this.status = "running"; // running | completed | failed | interrupted
     this.turnError = null;
     this.durationMs = null;
@@ -566,6 +597,7 @@ class TurnTracker {
     this.contextCompacted = false;
 
     this.waiters = new Set();
+    this.terminalWaiters = new Set();
   }
 
   recordTokenUsage(rawTokenUsage) {
@@ -692,30 +724,47 @@ class TurnTracker {
       this.latestPlan !== null ||
       this.latestDiff !== null ||
       this.reviewExitText !== null ||
-      this.hasReviewMode
+      this.hasReviewMode ||
+      this.linkedChildThreads.size > 0
     );
   }
 
   isTerminal() {
-    return (
-      this.status === "completed" ||
-      this.status === "failed" ||
-      this.status === "interrupted"
-    );
+    return TERMINAL_TURN_STATUSES.has(this.status);
   }
 
   markTerminal(status, turnError = null, durationMs = null) {
-    this.status = status;
+    if (this.isTerminal()) return false;
+    this.status = TERMINAL_TURN_STATUSES.has(status) ? status : "failed";
     this.turnError = turnError;
     this.durationMs = durationMs;
     this.completedAtWallMs = Date.now();
+    this.detached = false;
+    this.detachedAtWallMs = null;
+    return true;
+  }
+
+  markDetached() {
+    if (this.isTerminal() || this.detached) return false;
+    this.detached = true;
+    this.detachedAtWallMs = Date.now();
+    return true;
   }
 
   notifyWaiters(outcome) {
-    for (const resolve of this.waiters) {
+    const callbacks = Array.from(this.waiters);
+    this.waiters.clear();
+    for (const resolve of callbacks) {
       resolve(outcome);
     }
-    this.waiters.clear();
+  }
+
+  notifyTerminalWaiters(outcome) {
+    const callbacks = Array.from(this.terminalWaiters);
+    this.terminalWaiters.clear();
+    for (const resolve of callbacks) {
+      resolve(outcome);
+    }
   }
 
   toSummary(pendingApprovals = []) {
@@ -782,10 +831,15 @@ export class CodexAppServerClient {
     this.latestTurnByThread = new Map(); // threadId -> TurnTracker
     this.pendingTurnPolicyByThread = new Map(); // threadId -> policy for a turn currently starting
     this.pendingTurnPolicyOwnerByThread = new Map(); // threadId -> Symbol owner for pendingTurnPolicyByThread
-    this.inFlightTurnStartsByThread = new Map(); // threadId -> Set<Symbol> of runTurn calls currently starting
-    this.subscribedThreads = new Set(); // threadIds currently subscribed on activeConn
-    this.pendingApprovals = new Map(); // approvalId -> { approvalId, rpcId, method, params, createdAt, conn }
-    this.resolvedApprovalHistory = new Map(); // approvalId -> { resolvedAt, method, decision }
+    this.inFlightTurnStartsByThread = new Map(); // threadId -> Map<Symbol, { subscribed: boolean, closedUnexpectedly: boolean }>
+    this.inFlightReviewStarts = new Set(); // Set<{ closedThreads: Set<string> }> active only while awaiting review/start
+    this.inFlightStartPoliciesByThread = new Map(); // threadId -> Map<Symbol, string> of start token -> requested approvalHandling
+    this.subscribedThreads = new Set(); // threadIds explicitly subscribed on activeConn
+    this.internalChildThreads = new Set(); // verified internal subagent child threadIds observed on activeConn
+    this.parentByChildThread = new Map(); // childThreadId -> { parentThreadId, parentTurnId, conn, source }
+    this.expectedThreadCloses = new Map(); // threadId -> pending expected thread/closed count from safeUnsubscribe
+    this.pendingApprovals = new Map(); // approvalId -> ApprovalEntry
+    this.resolvedApprovalHistory = new Map(); // approvalId -> { resolvedAt, method, decision | resolvedBy }
     this.idleTimer = null;
   }
 
@@ -816,25 +870,25 @@ export class CodexAppServerClient {
 
   _pruneCompletedTurns() {
     const now = Date.now();
-    const terminalEntries = [];
+    const prunableEntries = [];
     for (const [key, tracker] of this.turns.entries()) {
-      if (!tracker.isTerminal()) continue;
-      if (tracker.completedAtWallMs && now - tracker.completedAtWallMs > TERMINAL_TURN_TTL_MS) {
+      if (!tracker.isTerminal() && !tracker.detached) continue;
+      const stampedAt = tracker.completedAtWallMs || tracker.detachedAtWallMs || 0;
+      if (stampedAt && now - stampedAt > TERMINAL_TURN_TTL_MS) {
         this._evictTurnEntry(key, tracker);
       } else {
-        terminalEntries.push([key, tracker]);
+        prunableEntries.push([key, tracker, stampedAt]);
       }
     }
-    if (terminalEntries.length > MAX_RETAINED_TERMINAL_TURNS) {
-      terminalEntries.sort(
-        (a, b) => (a[1].completedAtWallMs || 0) - (b[1].completedAtWallMs || 0)
-      );
-      const excess = terminalEntries.length - MAX_RETAINED_TERMINAL_TURNS;
+    if (prunableEntries.length > MAX_RETAINED_TERMINAL_TURNS) {
+      prunableEntries.sort((a, b) => a[2] - b[2]);
+      const excess = prunableEntries.length - MAX_RETAINED_TERMINAL_TURNS;
       for (let i = 0; i < excess; i++) {
-        const [key, tracker] = terminalEntries[i];
+        const [key, tracker] = prunableEntries[i];
         this._evictTurnEntry(key, tracker);
       }
     }
+    this._pruneOrphanLineage();
   }
 
   _evictTurnEntry(key, tracker) {
@@ -851,8 +905,11 @@ export class CodexAppServerClient {
     if (this.pendingApprovals.size > 0) {
       return true;
     }
+    for (const owners of this.inFlightTurnStartsByThread.values()) {
+      if (owners.size > 0) return true;
+    }
     for (const tracker of this.turns.values()) {
-      if (!tracker.isTerminal()) return true;
+      if (!tracker.isTerminal() && !tracker.detached) return true;
     }
     return false;
   }
@@ -896,6 +953,11 @@ export class CodexAppServerClient {
     };
     this.activeConn = conn;
     this.subscribedThreads.clear();
+    this.internalChildThreads.clear();
+    this.parentByChildThread.clear();
+    this.expectedThreadCloses.clear();
+    this.inFlightReviewStarts.clear();
+    this.inFlightStartPoliciesByThread.clear();
 
     conn.rlOut = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
     conn.rlOut.on("line", (line) => {
@@ -942,7 +1004,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "antigravity-codex-bridge",
             title: "Antigravity Codex Bridge",
-            version: "0.2.2",
+            version: "0.2.3",
           },
           capabilities: {
             experimentalApi: true,
@@ -1000,6 +1062,11 @@ export class CodexAppServerClient {
 
     this.activeConn = null;
     this.subscribedThreads.clear();
+    this.internalChildThreads.clear();
+    this.parentByChildThread.clear();
+    this.expectedThreadCloses.clear();
+    this.inFlightReviewStarts.clear();
+    this.inFlightStartPoliciesByThread.clear();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = null;
@@ -1012,9 +1079,10 @@ export class CodexAppServerClient {
     }
 
     for (const tracker of this.turns.values()) {
-      if (!tracker.isTerminal()) {
+      if (!tracker.isTerminal() && (!tracker.conn || tracker.conn === conn)) {
         tracker.markTerminal("failed", { message: error.message });
         tracker.notifyWaiters({ outcome: "disconnected", error });
+        tracker.notifyTerminalWaiters({ outcome: "disconnected", error });
       }
     }
   }
@@ -1042,6 +1110,9 @@ export class CodexAppServerClient {
         const msg = { jsonrpc: "2.0", id, method };
         if (params !== undefined) {
           msg.params = params;
+        }
+        if ((method === "turn/start" || method === "review/start") && params?.threadId) {
+          this._markTurnStartRpcDispatched(params.threadId);
         }
         this._writeJsonOnConn(conn, msg);
       } catch (err) {
@@ -1098,27 +1169,101 @@ export class CodexAppServerClient {
   _getOrCreateTracker(threadId, turnId, requestedPolicy, options = {}) {
     if (!threadId || !turnId) return null;
     const key = `${threadId}:${turnId}`;
+    const explicitBridgeOwned =
+      options.bridgeOwned !== undefined
+        ? Boolean(options.bridgeOwned)
+        : options.fromNotificationOnly === false;
+    const fromNotificationOnly =
+      options.fromNotificationOnly !== undefined
+        ? Boolean(options.fromNotificationOnly)
+        : !explicitBridgeOwned;
     let tracker = this.turns.get(key);
     if (!tracker) {
-      const initialPolicy =
-        requestedPolicy || this.pendingTurnPolicyByThread.get(threadId) || "defer";
+      const initialPolicy = requestedPolicy || "defer";
       tracker = new TurnTracker({
         threadId,
         turnId,
         approvalHandling: initialPolicy,
         isReviewTurn: Boolean(options.isReviewTurn),
-        fromNotificationOnly: Boolean(options.fromNotificationOnly),
+        fromNotificationOnly,
+        bridgeOwned: explicitBridgeOwned,
+        rootTurnId: options.rootTurnId ?? null,
+        ephemeral: Boolean(options.ephemeral),
+        conn: options.conn !== undefined ? options.conn : this.activeConn,
       });
       if (requestedPolicy) {
         tracker.policyLocked = true;
       }
+      let hasLatchedAmbiguousApproval = false;
+      let hasForeignOwnedPendingApproval = false;
+      if (!explicitBridgeOwned) {
+        for (const entry of this.pendingApprovals.values()) {
+          const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+          const entryTurn = entry.originTurnId ?? normalizeTurnIdFromParams(entry.params);
+          if (entryThread === threadId && entryTurn === turnId) {
+            if (entry.requiresExactOwner) {
+              hasLatchedAmbiguousApproval = true;
+            }
+            const sep = typeof entry.ownerTurnKey === "string" ? entry.ownerTurnKey.indexOf(":") : -1;
+            if (sep > 0 && entry.ownerTurnKey.slice(0, sep) !== threadId) {
+              hasForeignOwnedPendingApproval = true;
+            }
+          }
+        }
+        if (
+          !hasForeignOwnedPendingApproval &&
+          !hasLatchedAmbiguousApproval &&
+          this._hasActiveTurnStartRpcForThread(threadId)
+        ) {
+          tracker.startedDuringBridgeStart = true;
+        }
+      }
       this.turns.set(key, tracker);
+      if (
+        !explicitBridgeOwned &&
+        !tracker.startedDuringBridgeStart &&
+        !hasLatchedAmbiguousApproval
+      ) {
+        const lineage = this._resolveApprovalLineage(threadId, turnId);
+        const { rootThreadId, rootTurnId, rootTracker, rootExact } =
+          this._extractRootInfoFromLineage(lineage, threadId);
+        if (
+          rootThreadId &&
+          rootTurnId &&
+          (rootExact || (rootTracker?.bridgeOwned && !rootTracker.isTerminal()))
+        ) {
+          if (!tracker.rootTurnId || (rootExact && rootTracker?.bridgeOwned)) {
+            tracker.ownerTurnKey = `${rootThreadId}:${rootTurnId}`;
+            tracker.ownerExact = Boolean(rootExact);
+          }
+        }
+      }
     } else {
       if (options.isReviewTurn) {
         tracker.isReviewTurn = true;
       }
       if (options.fromNotificationOnly === false) {
         tracker.fromNotificationOnly = false;
+      }
+      if (explicitBridgeOwned) {
+        tracker.bridgeOwned = true;
+        tracker.ownerTurnKey = null;
+        tracker.ownerExact = false;
+        if (!tracker.isTerminal()) {
+          tracker.detached = false;
+          tracker.detachedAtWallMs = null;
+        }
+      }
+      if (typeof options.rootTurnId === "string" && options.rootTurnId && !tracker.rootTurnId) {
+        tracker.rootTurnId = options.rootTurnId;
+        tracker.ownerTurnKey = null;
+        tracker.ownerExact = false;
+      }
+      if (options.ephemeral !== undefined) {
+        tracker.ephemeral = Boolean(options.ephemeral);
+      }
+      if (!tracker.conn && this.activeConn) {
+        tracker.conn = this.activeConn;
       }
       if (requestedPolicy && !tracker.policyLocked) {
         tracker.approvalHandling = requestedPolicy;
@@ -1144,12 +1289,24 @@ export class CodexAppServerClient {
       if (
         tracker.threadId === threadId &&
         !tracker.isTerminal() &&
+        !tracker.detached &&
         (tracker.isReviewTurn || tracker.hasReviewMode)
       ) {
         return tracker;
       }
     }
     return null;
+  }
+
+  _hasDirectPendingApprovalForTurn(threadId, turnId) {
+    for (const entry of this.pendingApprovals.values()) {
+      const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+      const entryTurn = entry.originTurnId ?? normalizeTurnIdFromParams(entry.params);
+      if (entryThread === threadId && entryTurn === turnId) {
+        return true;
+      }
+    }
+    return false;
   }
 
   _reconcileOrphanReviewTurnTrackers(threadId, keepTurnId = null) {
@@ -1160,7 +1317,8 @@ export class CodexAppServerClient {
         tracker.turnId !== keepTurnId &&
         !tracker.isTerminal() &&
         tracker.fromNotificationOnly &&
-        !tracker.hasCapturedActivity()
+        !tracker.hasCapturedActivity() &&
+        !this._hasDirectPendingApprovalForTurn(tracker.threadId, tracker.turnId)
       ) {
         this._evictTurnEntry(key, tracker);
       }
@@ -1179,7 +1337,7 @@ export class CodexAppServerClient {
     }
     if (threadId) {
       const latest = this.latestTurnByThread.get(threadId);
-      if (latest && !latest.isTerminal()) {
+      if (latest && !latest.isTerminal() && !latest.detached) {
         return latest;
       }
     }
@@ -1197,9 +1355,46 @@ export class CodexAppServerClient {
     return tracker;
   }
 
+  _getActiveTrackersForThread(threadId, { bridgeOwnedOnly = false } = {}) {
+    if (!threadId) return [];
+    const active = [];
+    for (const tracker of this.turns.values()) {
+      if (tracker.threadId !== threadId || tracker.isTerminal() || tracker.detached) {
+        continue;
+      }
+      if (bridgeOwnedOnly && !tracker.bridgeOwned) continue;
+      active.push(tracker);
+    }
+    return active;
+  }
+
+  _findSoleActiveTrackerForThread(threadId, options = {}) {
+    const active = this._getActiveTrackersForThread(threadId, options);
+    return active.length === 1 ? active[0] : null;
+  }
+
+  _isSoleActiveTurnOnThread(threadId, turnId) {
+    const sole = this._findSoleActiveTrackerForThread(threadId);
+    return Boolean(sole && sole.turnId === turnId);
+  }
+
   _hasActiveTurnForThread(threadId) {
     for (const tracker of this.turns.values()) {
-      if (tracker.threadId === threadId && !tracker.isTerminal()) {
+      if (tracker.threadId === threadId && !tracker.isTerminal() && !tracker.detached) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  _hasActiveBridgeOwnedTurnForThread(threadId) {
+    for (const tracker of this.turns.values()) {
+      if (
+        tracker.threadId === threadId &&
+        tracker.bridgeOwned &&
+        !tracker.isTerminal() &&
+        !tracker.detached
+      ) {
         return true;
       }
     }
@@ -1213,42 +1408,1059 @@ export class CodexAppServerClient {
     return true;
   }
 
-  _beginInFlightTurnStart(threadId, token) {
-    let owners = this.inFlightTurnStartsByThread.get(threadId);
-    if (!owners) {
-      owners = new Set();
-      this.inFlightTurnStartsByThread.set(threadId, owners);
-    }
-    owners.add(token);
-  }
-
-  _endInFlightTurnStart(threadId, token) {
+  _hasActiveTurnStartRpcForThread(threadId) {
     const owners = this.inFlightTurnStartsByThread.get(threadId);
-    if (!owners) return;
-    owners.delete(token);
-    if (owners.size === 0) {
-      this.inFlightTurnStartsByThread.delete(threadId);
-    }
-  }
-
-  _hasPendingApprovalsForThread(threadId) {
-    for (const entry of this.pendingApprovals.values()) {
-      if (entry.params?.threadId === threadId) return true;
+    if (!owners) return false;
+    for (const state of owners.values()) {
+      if (state.turnStartSent) return true;
     }
     return false;
   }
 
+  _markTurnStartRpcDispatched(threadId) {
+    const owners = this.inFlightTurnStartsByThread.get(threadId);
+    if (!owners) return;
+    for (const state of owners.values()) {
+      if (state.readyForTurnStart) {
+        state.turnStartSent = true;
+      }
+    }
+  }
+
+  _beginInFlightTurnStart(threadId, token) {
+    let owners = this.inFlightTurnStartsByThread.get(threadId);
+    if (!owners) {
+      owners = new Map();
+      this.inFlightTurnStartsByThread.set(threadId, owners);
+    }
+    let state = owners.get(token);
+    if (!state) {
+      state = {
+        subscribed: false,
+        closedUnexpectedly: false,
+        readyForTurnStart: false,
+        turnStartSent: false,
+      };
+      owners.set(token, state);
+    }
+    return state;
+  }
+
+  _endInFlightTurnStart(threadId, token) {
+    const owners = this.inFlightTurnStartsByThread.get(threadId);
+    if (owners) {
+      owners.delete(token);
+      if (owners.size === 0) {
+        this.inFlightTurnStartsByThread.delete(threadId);
+      }
+    }
+    this._clearInFlightStartPolicy(threadId, token);
+  }
+
+  _setInFlightStartPolicy(threadId, token, policy) {
+    if (!threadId || !token || !policy) return;
+    let policies = this.inFlightStartPoliciesByThread.get(threadId);
+    if (!policies) {
+      policies = new Map();
+      this.inFlightStartPoliciesByThread.set(threadId, policies);
+    }
+    policies.set(token, policy);
+  }
+
+  _clearInFlightStartPolicy(threadId, token) {
+    const policies = this.inFlightStartPoliciesByThread.get(threadId);
+    if (!policies) return;
+    policies.delete(token);
+    if (policies.size === 0) {
+      this.inFlightStartPoliciesByThread.delete(threadId);
+    }
+  }
+
+  _getUnambiguousInFlightPolicy(threadId) {
+    if (!threadId) return null;
+    for (const tracker of this.turns.values()) {
+      if (tracker.threadId !== threadId || tracker.isTerminal() || tracker.detached) continue;
+      // Any already-active bridgeOwned turn OR pre-existing non-bridgeOwned turn (started before turn/start RPC)
+      // makes an in-flight start policy ambiguous on this thread (R7-1).
+      if (tracker.bridgeOwned || !tracker.startedDuringBridgeStart) {
+        return null;
+      }
+    }
+    const inFlightStarts = this.inFlightTurnStartsByThread.get(threadId);
+    if (inFlightStarts && inFlightStarts.size > 1) {
+      return null;
+    }
+    const policies = this.inFlightStartPoliciesByThread.get(threadId);
+    if (policies && policies.size > 0) {
+      if (policies.size === 1) {
+        const [token, policy] = policies.entries().next().value;
+        const startState = inFlightStarts?.get(token);
+        if (startState && !startState.turnStartSent) {
+          return null;
+        }
+        return policy;
+      }
+      return null;
+    }
+    if (this.pendingTurnPolicyByThread.has(threadId)) {
+      const ownerToken = this.pendingTurnPolicyOwnerByThread.get(threadId);
+      const startState = ownerToken ? inFlightStarts?.get(ownerToken) : null;
+      if (startState && !startState.turnStartSent) {
+        return null;
+      }
+      return this.pendingTurnPolicyByThread.get(threadId);
+    }
+    return null;
+  }
+
+  _hasPendingApprovalsForThread(threadId) {
+    for (const entry of this.pendingApprovals.values()) {
+      const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+      if (entryThread === threadId) return true;
+    }
+    return false;
+  }
+
+  _decrementExpectedThreadClose(threadId) {
+    const current = this.expectedThreadCloses.get(threadId) || 0;
+    if (current <= 1) {
+      this.expectedThreadCloses.delete(threadId);
+    } else {
+      this.expectedThreadCloses.set(threadId, current - 1);
+    }
+  }
+
   _maybeUnsubscribeThread(threadId) {
-    if (!threadId || !this.subscribedThreads.has(threadId)) return;
-    if (this._hasActiveTurnForThread(threadId)) return;
-    if (this._hasInFlightTurnStartForThread(threadId)) return;
-    if (this._hasPendingApprovalsForThread(threadId)) return;
-    this.safeUnsubscribe(threadId).catch(() => {});
+    if (!threadId) return;
+    if (this.subscribedThreads.has(threadId)) {
+      if (this._hasActiveTurnForThread(threadId)) return;
+      if (this._hasInFlightTurnStartForThread(threadId)) return;
+      if (this._hasPendingApprovalsForThread(threadId)) return;
+      this.safeUnsubscribe(threadId).catch(() => {});
+      return;
+    }
+    if (this.internalChildThreads.has(threadId)) {
+      const link = this.parentByChildThread.get(threadId);
+      if (
+        link &&
+        (this._hasActiveTurnForThread(link.parentThreadId) ||
+          this._hasInFlightTurnStartForThread(link.parentThreadId))
+      ) {
+        // Keep reusable internal child alive while its parent is still coordinating it
+        return;
+      }
+      this._bestEffortUnsubscribeInternalChild(threadId);
+    }
+  }
+
+  _recordResolvedApproval(approvalId, record) {
+    this.resolvedApprovalHistory.set(approvalId, record);
+    while (this.resolvedApprovalHistory.size > MAX_RETAINED_APPROVAL_HISTORY) {
+      const oldestKey = this.resolvedApprovalHistory.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.resolvedApprovalHistory.delete(oldestKey);
+    }
+  }
+
+  _markThreadSubscribed(threadId, startState = null) {
+    this.subscribedThreads.add(threadId);
+    this.internalChildThreads.delete(threadId);
+    if (startState) {
+      startState.subscribed = true;
+      startState.closedUnexpectedly = false;
+    }
+  }
+
+  _recordUnexpectedThreadClose(threadId) {
+    const owners = this.inFlightTurnStartsByThread.get(threadId);
+    if (owners) {
+      for (const state of owners.values()) {
+        if (state.subscribed) {
+          state.closedUnexpectedly = true;
+        }
+      }
+    }
+    for (const revState of this.inFlightReviewStarts) {
+      revState.closedThreads.add(threadId);
+    }
+  }
+
+  _hasMultipleActiveOrStartingTurnsOnThread(threadId) {
+    const active = this._getActiveTrackersForThread(threadId);
+    let bridgeOwnedActive = 0;
+    let unownedActive = 0;
+    for (const t of active) {
+      if (t.bridgeOwned) bridgeOwnedActive++;
+      else unownedActive++;
+    }
+    const inFlightCount = this.inFlightTurnStartsByThread.get(threadId)?.size || 0;
+    // Notification-only (non-bridgeOwned) trackers may correspond to currently in-flight turn/start RPCs,
+    // so do not double-count them against inFlightCount.
+    return bridgeOwnedActive + Math.max(inFlightCount, unownedActive) > 1;
+  }
+
+  _hasAncestorInChain(startThreadId, targetThreadId) {
+    const visited = new Set();
+    let cur = startThreadId;
+    while (cur && !visited.has(cur)) {
+      if (cur === targetThreadId) return true;
+      visited.add(cur);
+      const link = this.parentByChildThread.get(cur);
+      if (!link) break;
+      if (link.conn && this.activeConn && link.conn !== this.activeConn) break;
+      cur = link.parentThreadId;
+    }
+    return false;
+  }
+
+  _linkChildThread(childThreadId, parentThreadId, parentTurnId = null, source = "item") {
+    if (!childThreadId || !parentThreadId || childThreadId === parentThreadId) return false;
+    if (this._hasAncestorInChain(parentThreadId, childThreadId)) {
+      // Reject cycle
+      return false;
+    }
+    const existing = this.parentByChildThread.get(childThreadId);
+    let changed = false;
+    if (existing && (!existing.conn || !this.activeConn || existing.conn === this.activeConn)) {
+      if (existing.parentThreadId !== parentThreadId) {
+        // Reject conflicting re-parenting while existing direct parent link is still valid on this connection
+        return false;
+      }
+      if (!Array.isArray(existing.parentTurnIds)) {
+        existing.parentTurnIds = existing.parentTurnId ? [existing.parentTurnId] : [];
+      }
+      if (parentTurnId) {
+        const idx = existing.parentTurnIds.indexOf(parentTurnId);
+        if (idx !== -1) {
+          existing.parentTurnIds.splice(idx, 1);
+        } else {
+          changed = true;
+        }
+        existing.parentTurnIds.push(parentTurnId);
+        if (existing.parentTurnIds.length > 8) {
+          existing.parentTurnIds.shift();
+        }
+      }
+      if (parentTurnId && existing.parentTurnId !== parentTurnId) {
+        // Upgrade thread-only parent link or update to the latest explicit spawn/delegation turn on the same parent thread
+        if (!existing.parentTurnId) {
+          existing.parentTurnId = parentTurnId;
+          changed = true;
+        } else {
+          const prevParentTracker = this.turns.get(`${parentThreadId}:${existing.parentTurnId}`);
+          if (!prevParentTracker || prevParentTracker.isTerminal()) {
+            existing.parentTurnId = parentTurnId;
+            changed = true;
+          }
+        }
+      }
+    } else {
+      this.parentByChildThread.set(childThreadId, {
+        parentThreadId,
+        parentTurnId: parentTurnId || null,
+        parentTurnIds: parentTurnId ? [parentTurnId] : [],
+        conn: this.activeConn,
+        source,
+      });
+      changed = true;
+    }
+    if (!this.subscribedThreads.has(childThreadId)) {
+      this.internalChildThreads.add(childThreadId);
+    }
+    const parentTracker =
+      (parentTurnId ? this.turns.get(`${parentThreadId}:${parentTurnId}`) : null) ||
+      this._findSoleActiveTrackerForThread(parentThreadId);
+    if (parentTracker) {
+      parentTracker.linkedChildThreads.add(childThreadId);
+    }
+    if (changed) {
+      this._reconcilePendingApprovals();
+    }
+    return changed;
+  }
+
+  _findTrackerByTurnIdOnOtherThread(turnId, excludeThreadId, { allowTerminal = false } = {}) {
+    if (!turnId) return null;
+    let activeMatch = null;
+    let activeCount = 0;
+    let terminalMatch = null;
+    let terminalCount = 0;
+    for (const tracker of this.turns.values()) {
+      if (tracker.turnId !== turnId || tracker.threadId === excludeThreadId) continue;
+      if (!tracker.isTerminal() && !tracker.detached) {
+        activeCount++;
+        activeMatch = tracker;
+      } else if (allowTerminal && tracker.isTerminal()) {
+        terminalCount++;
+        terminalMatch = tracker;
+      }
+    }
+    if (activeCount === 1) return activeMatch;
+    if (activeCount > 1) return null;
+    if (allowTerminal && terminalCount === 1) return terminalMatch;
+    return null;
+  }
+
+  _findSoleTrackerByRootTurnIdForThread(threadId, rootTurnId) {
+    if (!threadId || !rootTurnId) return null;
+    let activeMatch = null;
+    let activeCount = 0;
+    let terminalMatch = null;
+    let terminalCount = 0;
+    for (const tracker of this.turns.values()) {
+      if (tracker.threadId !== threadId || tracker.rootTurnId !== rootTurnId) continue;
+      if (!tracker.isTerminal() && !tracker.detached) {
+        activeCount++;
+        activeMatch = tracker;
+      } else if (tracker.isTerminal()) {
+        terminalCount++;
+        terminalMatch = tracker;
+      }
+    }
+    if (activeCount === 1) return activeMatch;
+    if (activeCount > 1) return null;
+    if (terminalCount === 1) return terminalMatch;
+    return null;
+  }
+
+  _resolveIntermediateParentTurnId(parentThreadId, link, curRootTurnId) {
+    const explicitTurnIds =
+      Array.isArray(link.parentTurnIds) && link.parentTurnIds.length > 0
+        ? link.parentTurnIds
+        : link.parentTurnId
+          ? [link.parentTurnId]
+          : [];
+
+    const getOwnerTurnId = (tracker) =>
+      tracker?.rootTurnId ||
+      (typeof tracker?.ownerTurnKey === "string" && tracker.ownerTurnKey.includes(":")
+        ? tracker.ownerTurnKey.slice(tracker.ownerTurnKey.indexOf(":") + 1)
+        : null);
+
+    let newestLiveMatch = null;
+    let newestLiveNeutral = null;
+    let newestTerminalMatch = null;
+    let newestTerminalNeutral = null;
+    for (let i = explicitTurnIds.length - 1; i >= 0; i--) {
+      const tid = explicitTurnIds[i];
+      const tracker = this.turns.get(`${parentThreadId}:${tid}`) || null;
+      const ownerTurnId = getOwnerTurnId(tracker);
+      if (ownerTurnId && ownerTurnId !== curRootTurnId) {
+        continue;
+      }
+      const isMatch = Boolean(ownerTurnId && ownerTurnId === curRootTurnId);
+      const isTerminal = Boolean(tracker?.isTerminal());
+      if (!isTerminal) {
+        if (isMatch && !newestLiveMatch) newestLiveMatch = tid;
+        else if (!isMatch && !newestLiveNeutral) newestLiveNeutral = tid;
+      } else {
+        if (isMatch && !newestTerminalMatch) newestTerminalMatch = tid;
+        else if (!isMatch && !newestTerminalNeutral) newestTerminalNeutral = tid;
+      }
+    }
+
+    if (newestLiveMatch) return newestLiveMatch;
+    if (newestLiveNeutral) return newestLiveNeutral;
+    if (newestTerminalMatch) return newestTerminalMatch;
+
+    const matchingIntermediate = this._findSoleTrackerByRootTurnIdForThread(
+      parentThreadId,
+      curRootTurnId
+    );
+    if (matchingIntermediate && !matchingIntermediate.isTerminal()) {
+      return matchingIntermediate.turnId;
+    }
+    if (newestTerminalNeutral) return newestTerminalNeutral;
+    return matchingIntermediate ? matchingIntermediate.turnId : null;
+  }
+
+  _resolveApprovalLineage(
+    originThreadId,
+    originTurnId = null,
+    pinnedOwnerTurnKey = null,
+    { pinnedOwnerExact = false, requireExactOwner = false } = {}
+  ) {
+    const physicalExact =
+      originThreadId && originTurnId
+        ? this.turns.get(`${originThreadId}:${originTurnId}`) || null
+        : null;
+    // Finding 1: Never borrow another active turn on the same thread when an explicit originTurnId is unresolved.
+    const physicalActive = originTurnId
+      ? physicalExact && !physicalExact.isTerminal() && !physicalExact.detached
+        ? physicalExact
+        : null
+      : originThreadId
+        ? this._findSoleActiveTrackerForThread(originThreadId)
+        : null;
+
+    const effectivePinnedKey =
+      pinnedOwnerTurnKey ??
+      (!requireExactOwner && physicalExact && !physicalExact.bridgeOwned
+        ? physicalExact.ownerTurnKey
+        : null);
+    const effectivePinnedExact = pinnedOwnerTurnKey
+      ? Boolean(pinnedOwnerExact)
+      : Boolean(
+          !requireExactOwner &&
+            physicalExact &&
+            !physicalExact.bridgeOwned &&
+            physicalExact.ownerExact
+        );
+    const pinnedSep =
+      typeof effectivePinnedKey === "string" ? effectivePinnedKey.indexOf(":") : -1;
+    const pinnedOwnerThreadId = pinnedSep > 0 ? effectivePinnedKey.slice(0, pinnedSep) : null;
+    const pinnedOwnerTurnId =
+      pinnedSep > 0 ? effectivePinnedKey.slice(pinnedSep + 1) || null : null;
+
+    const curTurnRootId = (physicalExact ?? physicalActive)?.rootTurnId ?? null;
+    const isStartedDuringBridge = Boolean(
+      (physicalExact ?? physicalActive)?.startedDuringBridgeStart
+    );
+    const isOwnedByOtherParent = Boolean(
+      (pinnedOwnerThreadId && pinnedOwnerThreadId !== originThreadId) ||
+        (!isStartedDuringBridge && curTurnRootId && curTurnRootId !== originTurnId)
+    );
+
+    const ancestors = [];
+    let bridgeOwnedRoot = null;
+    let topAncestor = null;
+    let ownerExact = false;
+
+    // An independently bridge-owned turn (or any thread with an in-flight bridge runTurn/runReview
+    // for a non-foreign turn, or a thread-scoped callback on an independently bridge-managed thread)
+    // retains its own authority and never inherits policy from or routes approvals to an older parent (Finding 3 / R3-4).
+    if (physicalExact && physicalExact.bridgeOwned) {
+      return {
+        physicalExact,
+        physicalActive,
+        ancestors,
+        bridgeOwnedRoot: !physicalExact.isTerminal() ? physicalExact : null,
+        topAncestor: null,
+        ownerExact: true,
+        hasAmbiguousAncestor: false,
+        isOwnedByOtherParent: false,
+      };
+    }
+    if (
+      originThreadId &&
+      !isOwnedByOtherParent &&
+      (this._hasInFlightTurnStartForThread(originThreadId) ||
+        (!originTurnId && this._hasActiveBridgeOwnedTurnForThread(originThreadId)))
+    ) {
+      const ownBridgeRoot =
+        physicalActive && physicalActive.bridgeOwned && !physicalActive.isTerminal()
+          ? physicalActive
+          : null;
+      return {
+        physicalExact,
+        physicalActive,
+        ancestors,
+        bridgeOwnedRoot: ownBridgeRoot,
+        topAncestor: null,
+        ownerExact: Boolean(ownBridgeRoot),
+        hasAmbiguousAncestor: false,
+        isOwnedByOtherParent: false,
+      };
+    }
+
+    const visited = new Set();
+    if (originThreadId) visited.add(originThreadId);
+    let curThreadId = originThreadId;
+    let curRootTurnId = curTurnRootId;
+
+    while (curThreadId) {
+      const link = this.parentByChildThread.get(curThreadId);
+      if (!link || (link.conn && this.activeConn && link.conn !== this.activeConn)) {
+        // Fallback: use Turn.rootTurnId when direct link hasn't been observed yet
+        if (curRootTurnId) {
+          const rootMatch = this._findTrackerByTurnIdOnOtherThread(curRootTurnId, curThreadId, {
+            allowTerminal: true,
+          });
+          if (rootMatch && !visited.has(rootMatch.threadId)) {
+            visited.add(rootMatch.threadId);
+            const anc = {
+              threadId: rootMatch.threadId,
+              turnId: rootMatch.turnId,
+              tracker: rootMatch,
+              exact: true,
+              ambiguous: false,
+            };
+            ancestors.push(anc);
+            topAncestor = anc;
+            if (rootMatch.bridgeOwned && !rootMatch.isTerminal() && !bridgeOwnedRoot) {
+              bridgeOwnedRoot = rootMatch;
+              ownerExact = true;
+            }
+          }
+        }
+        break;
+      }
+      if (visited.has(link.parentThreadId)) break;
+      visited.add(link.parentThreadId);
+
+      const parentThreadId = link.parentThreadId;
+      const parentLinkAbove = this.parentByChildThread.get(parentThreadId);
+      const parentHasValidParent = Boolean(
+        parentLinkAbove &&
+          (!parentLinkAbove.conn || !this.activeConn || parentLinkAbove.conn === this.activeConn)
+      );
+      const pinnedTurnForParent =
+        pinnedOwnerThreadId === parentThreadId ? pinnedOwnerTurnId : null;
+      const parentHasMultipleTurns = this._hasMultipleActiveOrStartingTurnsOnThread(parentThreadId);
+      const linkTracker = link.parentTurnId
+        ? this.turns.get(`${parentThreadId}:${link.parentTurnId}`) || null
+        : null;
+      const rootOnOtherThread = curRootTurnId
+        ? this._findTrackerByTurnIdOnOtherThread(curRootTurnId, parentThreadId, {
+            allowTerminal: true,
+          })
+        : null;
+      const isIntermediateChild =
+        parentHasValidParent ||
+        Boolean(rootOnOtherThread) ||
+        Boolean(curRootTurnId && linkTracker?.rootTurnId === curRootTurnId) ||
+        (this.internalChildThreads.has(parentThreadId) &&
+          !this.subscribedThreads.has(parentThreadId));
+
+      // Prefer per-turn rootTurnId on the root thread, match intermediate turns by rootTurnId
+      // (skipping conflicting stale links on reused grandchildren), keep existing owner pins
+      // stable against later thread-level delegations, and mark ambiguous whenever per-turn
+      // rootTurnId proof is missing under a multi-turn parent or latched ambiguity.
+      let effectiveParentTurnId = null;
+      let isExactTurnLink = false;
+      let isAmbiguous = false;
+
+      if (curRootTurnId && this.turns.has(`${parentThreadId}:${curRootTurnId}`)) {
+        effectiveParentTurnId = curRootTurnId;
+        isExactTurnLink = true;
+      } else if (curRootTurnId && !isIntermediateChild) {
+        effectiveParentTurnId = curRootTurnId;
+        isExactTurnLink = true;
+      } else if (curRootTurnId && isIntermediateChild) {
+        // Preserve an existing pin targeting this intermediate thread (e.g. bridge-owned C:X with defer)
+        // unless that pinned tracker's own rootTurnId explicitly conflicts with curRootTurnId (R8-1).
+        const pinnedTracker = pinnedTurnForParent
+          ? this.turns.get(`${parentThreadId}:${pinnedTurnForParent}`) || null
+          : null;
+        const pinnedOwnerRootId = pinnedTracker?.rootTurnId ?? null;
+        if (pinnedTurnForParent && (!pinnedOwnerRootId || pinnedOwnerRootId === curRootTurnId)) {
+          effectiveParentTurnId = pinnedTurnForParent;
+          isExactTurnLink = effectivePinnedExact;
+        } else {
+          const resolvedIntermediateTurnId = this._resolveIntermediateParentTurnId(
+            parentThreadId,
+            link,
+            curRootTurnId
+          );
+          if (resolvedIntermediateTurnId) {
+            effectiveParentTurnId = resolvedIntermediateTurnId;
+            isExactTurnLink = true;
+          }
+        }
+      } else if (pinnedTurnForParent) {
+        effectiveParentTurnId = pinnedTurnForParent;
+        isExactTurnLink = effectivePinnedExact;
+      } else if (parentHasMultipleTurns || requireExactOwner) {
+        isAmbiguous = true;
+      } else if (link.parentTurnId) {
+        effectiveParentTurnId = link.parentTurnId;
+        isExactTurnLink = true;
+      }
+
+      let parentTracker = null;
+      if (effectiveParentTurnId) {
+        parentTracker = this.turns.get(`${parentThreadId}:${effectiveParentTurnId}`) || null;
+      } else if (!curRootTurnId && !isAmbiguous && !parentHasMultipleTurns && !requireExactOwner) {
+        parentTracker = this._findSoleActiveTrackerForThread(parentThreadId);
+      }
+
+      const resolvedParentTurnId = effectiveParentTurnId || parentTracker?.turnId || null;
+      const anc = {
+        threadId: parentThreadId,
+        turnId: resolvedParentTurnId,
+        tracker: parentTracker,
+        exact: isExactTurnLink,
+        ambiguous: isAmbiguous,
+      };
+      ancestors.push(anc);
+      topAncestor = anc;
+
+      if (parentTracker && parentTracker.bridgeOwned) {
+        if (!parentTracker.isTerminal() && !bridgeOwnedRoot) {
+          bridgeOwnedRoot = parentTracker;
+          ownerExact = isExactTurnLink;
+        }
+        if (parentTracker.policyLocked) {
+          break;
+        }
+      }
+
+      if (isAmbiguous) {
+        break;
+      }
+
+      curThreadId = parentThreadId;
+      // Preserve child's explicit rootTurnId; never let a stale intermediate tracker overwrite it.
+      curRootTurnId = curRootTurnId ?? parentTracker?.rootTurnId ?? null;
+    }
+
+    return {
+      physicalExact,
+      physicalActive,
+      ancestors,
+      bridgeOwnedRoot,
+      topAncestor,
+      ownerExact,
+      hasAmbiguousAncestor: ancestors.some((a) => a.ambiguous),
+      isOwnedByOtherParent,
+    };
+  }
+
+  _resolveEffectivePolicy(originThreadId, originTurnId = null, pinnedOwnerTurnKey = null, options = {}) {
+    const lineage = this._resolveApprovalLineage(originThreadId, originTurnId, pinnedOwnerTurnKey, options);
+    const { physicalExact, physicalActive, ancestors } = lineage;
+
+    // Never inherit auto-accept/decline from a completed/failed/interrupted tracker
+    if (physicalExact && physicalExact.isTerminal()) {
+      return { policy: "defer", sourceTracker: null, lineage };
+    }
+
+    if (physicalActive && physicalActive.policyLocked) {
+      return { policy: physicalActive.approvalHandling, sourceTracker: physicalActive, lineage };
+    }
+
+    if (originThreadId && !lineage.isOwnedByOtherParent) {
+      const inFlightPolicy = this._getUnambiguousInFlightPolicy(originThreadId);
+      if (inFlightPolicy) {
+        return { policy: inFlightPolicy, sourceTracker: physicalActive, lineage };
+      }
+    }
+
+    for (const anc of ancestors) {
+      if (anc.ambiguous) {
+        return { policy: "defer", sourceTracker: null, lineage };
+      }
+      if (anc.tracker) {
+        if (anc.tracker.isTerminal() || anc.tracker.detached) {
+          // Completed/detached ancestor must never authorize automatic approval
+          break;
+        }
+        if (anc.tracker.policyLocked) {
+          return { policy: anc.tracker.approvalHandling, sourceTracker: anc.tracker, lineage };
+        }
+      } else if (anc.turnId && !anc.exact) {
+        // Provisional pin whose tracker is gone must never borrow a later in-flight turn's policy
+        break;
+      }
+      const ancInFlightPolicy = this._getUnambiguousInFlightPolicy(anc.threadId);
+      if (ancInFlightPolicy) {
+        return { policy: ancInFlightPolicy, sourceTracker: anc.tracker, lineage };
+      }
+    }
+
+    return { policy: "defer", sourceTracker: null, lineage };
+  }
+
+  _recordAutoApproved(method, policy, params, physicalTracker, sourceTracker) {
+    const event = {
+      method,
+      policy,
+      summary: params?.command || params?.reason || params?.serverName || method,
+    };
+    if (physicalTracker && !physicalTracker.isTerminal()) {
+      physicalTracker.autoApprovedEvents.push(event);
+    }
+    if (sourceTracker && sourceTracker !== physicalTracker && !sourceTracker.isTerminal()) {
+      sourceTracker.autoApprovedEvents.push(event);
+    }
+  }
+
+  _extractRootInfoFromLineage(lineage, originThreadId) {
+    const bridgeRoot = lineage.bridgeOwnedRoot;
+    if (bridgeRoot && bridgeRoot.threadId !== originThreadId) {
+      return {
+        rootThreadId: bridgeRoot.threadId,
+        rootTurnId: bridgeRoot.turnId ?? null,
+        rootTracker: bridgeRoot,
+        rootExact: Boolean(lineage.ownerExact),
+      };
+    }
+    const top = lineage.topAncestor;
+    if (top && !top.ambiguous && top.threadId && top.threadId !== originThreadId) {
+      return {
+        rootThreadId: top.threadId,
+        rootTurnId: top.turnId ?? null,
+        rootTracker: top.tracker ?? null,
+        rootExact: Boolean(top.exact && top.turnId),
+      };
+    }
+    return {
+      rootThreadId: null,
+      rootTurnId: null,
+      rootTracker: null,
+      rootExact: false,
+    };
+  }
+
+  _notifyApprovalWaiters(entry, lineage = null) {
+    const resolved =
+      lineage ||
+      this._resolveApprovalLineage(
+        entry.originThreadId,
+        entry.originTurnId,
+        entry.ownerTurnKey ?? null,
+        {
+          pinnedOwnerExact: Boolean(entry.ownerExact),
+          requireExactOwner: Boolean(entry.requiresExactOwner),
+        }
+      );
+    const notified = new Set();
+    const wake = (tracker) => {
+      if (!tracker || tracker.isTerminal() || notified.has(tracker)) return;
+      notified.add(tracker);
+      tracker.notifyWaiters({ outcome: "awaiting_approval", approvalId: entry.approvalId });
+    };
+
+    if (resolved.physicalActive) {
+      wake(resolved.physicalActive);
+    } else if (entry.originThreadId && !entry.originTurnId) {
+      for (const t of this._getActiveTrackersForThread(entry.originThreadId)) {
+        wake(t);
+      }
+    }
+
+    for (const anc of resolved.ancestors) {
+      if (anc.ambiguous) continue;
+      if (anc.tracker) {
+        wake(anc.tracker);
+      } else if (
+        anc.threadId &&
+        !anc.turnId &&
+        !this._hasInFlightTurnStartForThread(anc.threadId)
+      ) {
+        const sole = this._findSoleActiveTrackerForThread(anc.threadId);
+        if (sole) wake(sole);
+      }
+    }
+  }
+
+  _updateEntryOwnerSnapshot(entry, lineage) {
+    if (lineage.hasAmbiguousAncestor) {
+      entry.requiresExactOwner = true;
+    }
+    const { rootThreadId, rootTurnId, rootTracker, rootExact } =
+      this._extractRootInfoFromLineage(lineage, entry.originThreadId);
+    if (!rootThreadId || !rootTurnId) return;
+    const nextKey = `${rootThreadId}:${rootTurnId}`;
+    // Always upgrade provisional ownership as soon as exact lineage establishes the true root (even before its tracker binds).
+    if (rootExact) {
+      if (!entry.ownerExact || entry.ownerTurnKey !== nextKey) {
+        entry.ownerTurnKey = nextKey;
+        entry.ownerExact = true;
+      }
+    } else if (!entry.ownerTurnKey && rootTracker?.bridgeOwned && !rootTracker.isTerminal()) {
+      entry.ownerTurnKey = nextKey;
+      entry.ownerExact = false;
+    }
+    if (entry.originThreadId && entry.originTurnId && entry.ownerTurnKey) {
+      const phys = this.turns.get(`${entry.originThreadId}:${entry.originTurnId}`);
+      if (phys && !phys.bridgeOwned && (!phys.rootTurnId || entry.ownerExact)) {
+        if (
+          !phys.ownerTurnKey ||
+          (entry.ownerExact && (!phys.ownerExact || phys.ownerTurnKey !== entry.ownerTurnKey))
+        ) {
+          phys.ownerTurnKey = entry.ownerTurnKey;
+          phys.ownerExact = Boolean(entry.ownerExact);
+        }
+      }
+    }
+  }
+
+  _reconcilePendingApprovals() {
+    if (this.pendingApprovals.size === 0) return;
+    for (const [aprId, entry] of Array.from(this.pendingApprovals.entries())) {
+      if (!this.pendingApprovals.has(aprId)) continue;
+      if (entry.conn && this.activeConn && entry.conn !== this.activeConn) continue;
+
+      const { policy, sourceTracker, lineage } = this._resolveEffectivePolicy(
+        entry.originThreadId,
+        entry.originTurnId,
+        entry.ownerTurnKey ?? null,
+        {
+          pinnedOwnerExact: Boolean(entry.ownerExact),
+          requireExactOwner: Boolean(entry.requiresExactOwner),
+        }
+      );
+
+      this._updateEntryOwnerSnapshot(entry, lineage);
+
+      if (!entry.surfacedForManual) {
+        const autoReply = this._tryAutoRespond(entry.method, entry.params, policy);
+        if (autoReply !== null) {
+          try {
+            this._writeJsonOnConn(entry.conn, {
+              jsonrpc: "2.0",
+              id: entry.rpcId,
+              result: autoReply,
+            });
+            this.pendingApprovals.delete(aprId);
+            this._recordResolvedApproval(aprId, {
+              resolvedAt: Date.now(),
+              method: entry.method,
+              decision: policy,
+              resolvedBy: "auto_reconciled",
+            });
+            this._recordAutoApproved(
+              entry.method,
+              policy,
+              entry.params,
+              lineage.physicalActive,
+              sourceTracker
+            );
+            if (entry.originThreadId) {
+              this._maybeUnsubscribeThread(entry.originThreadId);
+            }
+            continue;
+          } catch {
+            // Keep pending for manual resolution if write failed
+          }
+        }
+      }
+
+      this._notifyApprovalWaiters(entry, lineage);
+    }
+  }
+
+  _lineageBelongsToTurn(lineage, parentThreadId, parentTurnId, parentHasOtherWork) {
+    for (const anc of lineage.ancestors) {
+      if (anc.threadId !== parentThreadId) continue;
+      if (anc.ambiguous) return false;
+      if (anc.turnId === parentTurnId) return true;
+      if (!anc.turnId && !parentHasOtherWork) return true;
+    }
+    return false;
+  }
+
+  _collectOwnedDescendantScope(parentThreadId, parentTurnId) {
+    const parentHasOtherWork =
+      this._hasActiveTurnForThread(parentThreadId) ||
+      this._hasInFlightTurnStartForThread(parentThreadId);
+
+    const ownedTrackers = new Set();
+    const ownedApprovalIds = new Set();
+    const candidateThreads = new Set();
+
+    // 1. Identify non-bridgeOwned child trackers owned by (parentThreadId, parentTurnId) via unified lineage resolution
+    for (const t of this.turns.values()) {
+      if (t.threadId === parentThreadId || t.bridgeOwned) continue;
+      if (t.conn && this.activeConn && t.conn !== this.activeConn) continue;
+      const lineage = this._resolveApprovalLineage(t.threadId, t.turnId, t.ownerTurnKey ?? null, {
+        pinnedOwnerExact: Boolean(t.ownerExact),
+      });
+      if (this._lineageBelongsToTurn(lineage, parentThreadId, parentTurnId, parentHasOtherWork)) {
+        if (!t.isTerminal()) {
+          ownedTrackers.add(t);
+        }
+        candidateThreads.add(t.threadId);
+      }
+    }
+
+    // 2. Identify pending approvals owned by (parentThreadId, parentTurnId) on descendant threads
+    for (const [aprId, entry] of this.pendingApprovals.entries()) {
+      const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+      if (!entryThread || entryThread === parentThreadId) continue;
+      if (entry.conn && this.activeConn && entry.conn !== this.activeConn) continue;
+      const entryTurn = entry.originTurnId ?? normalizeTurnIdFromParams(entry.params);
+      const lineage = this._resolveApprovalLineage(
+        entryThread,
+        entryTurn,
+        entry.ownerTurnKey ?? null,
+        {
+          pinnedOwnerExact: Boolean(entry.ownerExact),
+          requireExactOwner: Boolean(entry.requiresExactOwner),
+        }
+      );
+      if (this._lineageBelongsToTurn(lineage, parentThreadId, parentTurnId, parentHasOtherWork)) {
+        ownedApprovalIds.add(aprId);
+        candidateThreads.add(entryThread);
+        if (entryTurn) {
+          const entryTracker = this.turns.get(`${entryThread}:${entryTurn}`);
+          if (entryTracker && !entryTracker.bridgeOwned && !entryTracker.isTerminal()) {
+            ownedTrackers.add(entryTracker);
+          }
+        }
+      }
+    }
+
+    // 3. Also include direct/transitive linked child threads that may already have completed or have no tracker yet
+    const queue = [{ threadId: parentThreadId, turnId: parentTurnId }];
+    const visited = new Set([parentThreadId]);
+    while (queue.length > 0) {
+      const current = queue.shift();
+      for (const [childThreadId, link] of this.parentByChildThread.entries()) {
+        if (visited.has(childThreadId)) continue;
+        if (link.conn && this.activeConn && link.conn !== this.activeConn) continue;
+        if (link.parentThreadId !== current.threadId) continue;
+        const explicitTurnIds =
+          Array.isArray(link.parentTurnIds) && link.parentTurnIds.length > 0
+            ? link.parentTurnIds
+            : link.parentTurnId
+              ? [link.parentTurnId]
+              : [];
+        if (current.turnId && explicitTurnIds.length > 0 && !explicitTurnIds.includes(current.turnId)) {
+          continue;
+        }
+        if (current.turnId && explicitTurnIds.length === 0 && parentHasOtherWork) {
+          continue;
+        }
+        if (this._hasActiveBridgeOwnedTurnForThread(childThreadId)) continue;
+        if (this._hasInFlightTurnStartForThread(childThreadId)) continue;
+        visited.add(childThreadId);
+        candidateThreads.add(childThreadId);
+        queue.push({ threadId: childThreadId, turnId: null });
+      }
+    }
+
+    return { ownedTrackers, ownedApprovalIds, candidateThreads };
+  }
+
+  _cleanupOwnedDescendantsForSettledTracker(tracker) {
+    if (!tracker || !tracker.isTerminal()) return;
+    const { ownedTrackers, ownedApprovalIds, candidateThreads } =
+      this._collectOwnedDescendantScope(tracker.threadId, tracker.turnId);
+
+    for (const childTracker of ownedTrackers) {
+      childTracker.markDetached();
+    }
+
+    if (tracker.status === "interrupted" || tracker.status === "failed") {
+      for (const aprId of ownedApprovalIds) {
+        const entry = this.pendingApprovals.get(aprId);
+        if (!entry) continue;
+        const declinePayload = this._tryAutoRespond(entry.method, entry.params, "decline");
+        if (declinePayload !== null && entry.conn && !entry.conn.closed) {
+          try {
+            this._writeJsonOnConn(entry.conn, {
+              jsonrpc: "2.0",
+              id: entry.rpcId,
+              result: declinePayload,
+            });
+          } catch {}
+        }
+        this.pendingApprovals.delete(aprId);
+        this._recordResolvedApproval(aprId, {
+          resolvedAt: Date.now(),
+          method: entry.method,
+          resolvedBy: "parent_settled",
+        });
+      }
+    }
+
+    for (const childThreadId of candidateThreads) {
+      // Only unsubscribe if this child thread has no other active non-detached tracker (e.g. reused child under sibling turn B)
+      this._bestEffortUnsubscribeInternalChild(childThreadId);
+    }
+  }
+
+  _retireApprovalsForExactTurn(threadId, turnId, resolvedBy = "turn_settled") {
+    for (const [aprId, entry] of Array.from(this.pendingApprovals.entries())) {
+      const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+      const entryTurn = entry.originTurnId ?? normalizeTurnIdFromParams(entry.params);
+      if (entryThread === threadId && entryTurn === turnId) {
+        this.pendingApprovals.delete(aprId);
+        this._recordResolvedApproval(aprId, {
+          resolvedAt: Date.now(),
+          method: entry.method,
+          resolvedBy,
+        });
+      }
+    }
+  }
+
+  _retireApprovalsForPhysicalThread(threadId, resolvedBy = "thread_closed") {
+    for (const [aprId, entry] of Array.from(this.pendingApprovals.entries())) {
+      const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+      if (entryThread === threadId) {
+        this.pendingApprovals.delete(aprId);
+        this._recordResolvedApproval(aprId, {
+          resolvedAt: Date.now(),
+          method: entry.method,
+          resolvedBy,
+        });
+      }
+    }
+  }
+
+  _bestEffortUnsubscribeInternalChild(childThreadId) {
+    if (!childThreadId || !this.internalChildThreads.has(childThreadId)) return;
+    if (this.subscribedThreads.has(childThreadId)) return;
+    if (this._hasActiveTurnForThread(childThreadId)) return;
+    if (this._hasInFlightTurnStartForThread(childThreadId)) return;
+    if (this._hasPendingApprovalsForThread(childThreadId)) return;
+    this.internalChildThreads.delete(childThreadId);
+    const conn = this.activeConn;
+    if (!conn || conn.closed || typeof this._rawRequestOnConn !== "function") return;
+    this.expectedThreadCloses.set(
+      childThreadId,
+      (this.expectedThreadCloses.get(childThreadId) || 0) + 1
+    );
+    this._rawRequestOnConn(conn, "thread/unsubscribe", { threadId: childThreadId }, 5_000)
+      .then((res) => {
+        if (res?.status === "notSubscribed" || res?.status === "notLoaded") {
+          this._decrementExpectedThreadClose(childThreadId);
+        }
+      })
+      .catch(() => {
+        this._decrementExpectedThreadClose(childThreadId);
+      });
+  }
+
+  _pruneOrphanLineage() {
+    for (const [childThreadId, link] of Array.from(this.parentByChildThread.entries())) {
+      const childHasTracker = this._hasActiveTurnForThread(childThreadId);
+      const childHasPending = this._hasPendingApprovalsForThread(childThreadId);
+      if (!childHasTracker && !childHasPending) {
+        const parentHasActive = this._hasActiveTurnForThread(link.parentThreadId);
+        const parentHasInFlight = this._hasInFlightTurnStartForThread(link.parentThreadId);
+        if (!parentHasActive && !parentHasInFlight) {
+          this.parentByChildThread.delete(childThreadId);
+        }
+      }
+    }
+  }
+
+  _settleTracker(tracker, status, turnError = null, durationMs = null) {
+    if (!tracker || tracker.isTerminal()) return false;
+    const validStatus = TERMINAL_TURN_STATUSES.has(status) ? status : "failed";
+    const resolvedError =
+      validStatus === "failed" && status !== "failed" && !turnError
+        ? { message: `Invalid terminal turn status '${String(status)}'.` }
+        : turnError;
+
+    tracker.markTerminal(validStatus, resolvedError, durationMs);
+
+    // Retire stale pending approvals belonging to this exact physical turn
+    this._retireApprovalsForExactTurn(tracker.threadId, tracker.turnId, "turn_settled");
+
+    // Detach exclusively owned internal descendants, retire abandoned child approvals on interrupt/fail, and release idle children
+    this._cleanupOwnedDescendantsForSettledTracker(tracker);
+
+    tracker.notifyWaiters({ outcome: "completed" });
+    tracker.notifyTerminalWaiters({ outcome: "completed" });
+    this._pruneOrphanLineage();
+    return true;
   }
 
   _handleNotification(msg) {
     const p = msg.params || {};
     switch (msg.method) {
+      case "thread/started": {
+        const thr = p.thread;
+        if (thr?.id && thr?.parentThreadId) {
+          this._linkChildThread(thr.id, thr.parentThreadId, null, "thread/started");
+        }
+        break;
+      }
       case "turn/started": {
         if (p.threadId && p.turn?.id) {
           const key = `${p.threadId}:${p.turn.id}`;
@@ -1261,16 +2473,28 @@ export class CodexAppServerClient {
               break;
             }
           }
+          const rootTurnId = typeof p.turn.rootTurnId === "string" ? p.turn.rootTurnId : null;
           this._getOrCreateTracker(p.threadId, p.turn.id, undefined, {
             fromNotificationOnly: true,
+            bridgeOwned: false,
+            rootTurnId,
           });
+          // Finding 6 & 7: Do NOT write inferred rootTurnId into direct parentByChildThread (which would flatten P->C->G);
+          // instead track internal child candidacy and let unified lineage resolution consult tracker.rootTurnId.
+          if (rootTurnId && rootTurnId !== p.turn.id && !this.subscribedThreads.has(p.threadId)) {
+            this.internalChildThreads.add(p.threadId);
+          }
+          this._reconcilePendingApprovals();
         }
         break;
       }
       case "item/agentMessage/delta": {
         const tracker =
           this._findExistingTracker(p.threadId, p.turnId) ||
-          this._getOrCreateTracker(p.threadId, p.turnId);
+          this._getOrCreateTracker(p.threadId, p.turnId, undefined, {
+            fromNotificationOnly: true,
+            bridgeOwned: false,
+          });
         if (tracker) {
           tracker.recordMessageDelta(p.itemId, p.delta);
         }
@@ -1289,9 +2513,40 @@ export class CodexAppServerClient {
         }
         const tracker =
           this._findExistingTracker(p.threadId, p.turnId) ||
-          this._getOrCreateTracker(p.threadId, p.turnId);
+          this._getOrCreateTracker(p.threadId, p.turnId, undefined, {
+            fromNotificationOnly: true,
+            bridgeOwned: false,
+          });
         if (tracker && p.item) {
           tracker.recordItem(p.item, { completed: msg.method === "item/completed" });
+        }
+        if (p.item?.type === "subAgentActivity" && p.item.kind === "started") {
+          if (p.item.agentThreadId && p.threadId) {
+            this._linkChildThread(
+              p.item.agentThreadId,
+              p.threadId,
+              p.turnId ?? null,
+              "subAgentActivity"
+            );
+          }
+        } else if (
+          p.item?.type === "collabAgentToolCall" &&
+          p.item.tool === "spawnAgent" &&
+          p.item.status !== "failed"
+        ) {
+          const senderThreadId = p.item.senderThreadId || p.threadId;
+          if (senderThreadId && Array.isArray(p.item.receiverThreadIds)) {
+            for (const receiverId of p.item.receiverThreadIds) {
+              if (typeof receiverId === "string" && receiverId) {
+                this._linkChildThread(
+                  receiverId,
+                  senderThreadId,
+                  p.turnId ?? null,
+                  "collabAgentToolCall:spawnAgent"
+                );
+              }
+            }
+          }
         }
         break;
       }
@@ -1353,61 +2608,146 @@ export class CodexAppServerClient {
         }
         break;
       }
+      case "thread/status/changed": {
+        // Advisory only: upstream updates idle watch state before emitting turn/completed,
+        // so never prematurely settle a turn from idle/notLoaded. Record systemError diagnostics.
+        if (p.threadId && p.status?.type === "systemError") {
+          for (const tracker of this.turns.values()) {
+            if (tracker.threadId === p.threadId && !tracker.isTerminal() && !tracker.detached) {
+              tracker.errors.push("Thread entered systemError status.");
+            }
+          }
+        }
+        break;
+      }
       case "thread/closed": {
         if (p.threadId) {
+          const expectedCount = this.expectedThreadCloses.get(p.threadId) || 0;
+          if (expectedCount > 0) {
+            this._decrementExpectedThreadClose(p.threadId);
+            // Expected closure from an earlier intentional unsubscribe:
+            // preserve any newly resumed bridge subscription, but detach any late non-bridgeOwned trackers
+            // and retire any abandoned approvals on an unsubscribed thread (Finding 8).
+            if (!this.subscribedThreads.has(p.threadId)) {
+              for (const tracker of this.turns.values()) {
+                if (
+                  tracker.threadId === p.threadId &&
+                  !tracker.bridgeOwned &&
+                  !tracker.isTerminal() &&
+                  (!tracker.conn || !this.activeConn || tracker.conn === this.activeConn)
+                ) {
+                  tracker.markDetached();
+                }
+              }
+              if (
+                !this._hasActiveBridgeOwnedTurnForThread(p.threadId) &&
+                !this._hasInFlightTurnStartForThread(p.threadId)
+              ) {
+                this._retireApprovalsForPhysicalThread(p.threadId, "thread_closed");
+              }
+              this.internalChildThreads.delete(p.threadId);
+              this.parentByChildThread.delete(p.threadId);
+              this._pruneOrphanLineage();
+              this.touchIdleTimer();
+            }
+            break;
+          }
+          this._recordUnexpectedThreadClose(p.threadId);
           this.subscribedThreads.delete(p.threadId);
+          this.internalChildThreads.delete(p.threadId);
+          this.parentByChildThread.delete(p.threadId);
+          // Synchronously revoke any in-flight start policies so approvals arriving before runTurn resumes cannot auto-accept.
+          this.inFlightStartPoliciesByThread.delete(p.threadId);
+          this.pendingTurnPolicyByThread.delete(p.threadId);
+          this.pendingTurnPolicyOwnerByThread.delete(p.threadId);
+          const closeErr = {
+            message: `Thread '${p.threadId}' closed unexpectedly before turn completed.`,
+          };
+          for (const tracker of this.turns.values()) {
+            if (
+              tracker.threadId === p.threadId &&
+              !tracker.isTerminal() &&
+              (!tracker.conn || !this.activeConn || tracker.conn === this.activeConn)
+            ) {
+              this._settleTracker(tracker, "failed", closeErr, null);
+            }
+          }
+          this._retireApprovalsForPhysicalThread(p.threadId, "thread_closed");
+          this._pruneOrphanLineage();
+          this.touchIdleTimer();
         }
         break;
       }
       case "serverRequest/resolved": {
-        let affectedThreadId = p.threadId ?? null;
+        const explicitThreadId = normalizeThreadIdFromParams(p);
+        const affectedThreads = new Set();
+        if (explicitThreadId) affectedThreads.add(explicitThreadId);
         if (p.requestId !== undefined) {
-          for (const [aprId, entry] of this.pendingApprovals.entries()) {
-            if (String(entry.rpcId) === String(p.requestId)) {
-              affectedThreadId = affectedThreadId || entry.params?.threadId || null;
-              this.pendingApprovals.delete(aprId);
-              this.resolvedApprovalHistory.set(aprId, {
-                resolvedAt: Date.now(),
-                method: entry.method,
-                resolvedBy: "server",
-              });
-            }
+          for (const [aprId, entry] of Array.from(this.pendingApprovals.entries())) {
+            // Finding 9: Strict RPC ID equality (numeric 7 !== string "7")
+            if (entry.rpcId !== p.requestId) continue;
+            if (entry.conn && this.activeConn && entry.conn !== this.activeConn) continue;
+            const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+            if (explicitThreadId && entryThread && entryThread !== explicitThreadId) continue;
+            if (entryThread) affectedThreads.add(entryThread);
+            this.pendingApprovals.delete(aprId);
+            this._recordResolvedApproval(aprId, {
+              resolvedAt: Date.now(),
+              method: entry.method,
+              resolvedBy: "server",
+            });
           }
         }
-        if (affectedThreadId) {
-          this._maybeUnsubscribeThread(affectedThreadId);
+        for (const tid of affectedThreads) {
+          this._maybeUnsubscribeThread(tid);
         }
         break;
       }
       case "turn/completed": {
         const turn = p.turn || {};
-        const tracker =
-          this._findExistingTracker(p.threadId, turn.id) ||
-          this._getOrCreateTracker(p.threadId, turn.id);
-        if (tracker) {
-          const wasAlreadyTerminal = tracker.isTerminal();
-          const hasExactTurnIds =
-            typeof p.threadId === "string" &&
-            p.threadId.length > 0 &&
-            typeof turn.id === "string" &&
-            turn.id.length > 0;
+        const hasThreadId = typeof p.threadId === "string" && p.threadId.length > 0;
+        const hasTurnId = typeof turn.id === "string" && turn.id.length > 0;
+        let tracker = null;
+        if (hasThreadId && hasTurnId) {
+          tracker =
+            this.turns.get(`${p.threadId}:${turn.id}`) ||
+            this._getOrCreateTracker(p.threadId, turn.id, undefined, {
+              fromNotificationOnly: true,
+              bridgeOwned: false,
+            });
+        } else if (hasThreadId) {
+          tracker = this._findSoleActiveTrackerForThread(p.threadId);
+        }
+
+        if (tracker && !tracker.isTerminal()) {
+          const rawStatus = turn.status;
+          const resolvedStatus =
+            rawStatus === undefined || rawStatus === null
+              ? "completed"
+              : TERMINAL_TURN_STATUSES.has(rawStatus)
+                ? rawStatus
+                : "failed";
+          const resolvedError =
+            resolvedStatus === "failed" && rawStatus !== "failed"
+              ? {
+                  message: `codex app-server emitted turn/completed with non-terminal status '${String(rawStatus)}'.`,
+                  rawStatus,
+                }
+              : turn.error ?? null;
           const allowCompactionCompletion =
-            !wasAlreadyTerminal && hasExactTurnIds && turn.status === "completed";
+            hasThreadId && hasTurnId && rawStatus === "completed";
           if (Array.isArray(turn.items)) {
             for (const item of turn.items) {
               tracker.recordItem(item, { completed: allowCompactionCompletion });
             }
           }
-          tracker.markTerminal(
-            turn.status || "completed",
-            turn.error ?? null,
-            turn.durationMs ?? null
-          );
-          tracker.notifyWaiters({ outcome: "completed" });
+          this._settleTracker(tracker, resolvedStatus, resolvedError, turn.durationMs ?? null);
         }
-        if (p.threadId) {
-          this.pendingTurnPolicyByThread.delete(p.threadId);
-          this.pendingTurnPolicyOwnerByThread.delete(p.threadId);
+        if (hasThreadId) {
+          if (!this._hasInFlightTurnStartForThread(p.threadId)) {
+            this.pendingTurnPolicyByThread.delete(p.threadId);
+            this.pendingTurnPolicyOwnerByThread.delete(p.threadId);
+          }
           this._maybeUnsubscribeThread(p.threadId);
         }
         this.touchIdleTimer();
@@ -1418,20 +2758,88 @@ export class CodexAppServerClient {
     }
   }
 
-  _getPendingApprovalsForScope(threadId = null, turnId = null) {
+  _getPendingApprovalsForScope(threadId = null, turnId = null, { markSurfaced = true } = {}) {
     const list = [];
     for (const entry of this.pendingApprovals.values()) {
-      const entryThread = entry.params?.threadId ?? null;
-      const entryTurn = entry.params?.turnId ?? null;
-      if (threadId && entryThread !== threadId) continue;
-      if (turnId && entryTurn && entryTurn !== turnId) continue;
-      list.push({
+      const entryThread = entry.originThreadId ?? normalizeThreadIdFromParams(entry.params);
+      const entryTurn = entry.originTurnId ?? normalizeTurnIdFromParams(entry.params);
+      const lineage = this._resolveApprovalLineage(
+        entryThread,
+        entryTurn,
+        entry.ownerTurnKey ?? null,
+        {
+          pinnedOwnerExact: Boolean(entry.ownerExact),
+          requireExactOwner: Boolean(entry.requiresExactOwner),
+        }
+      );
+
+      let matches = false;
+      if (!threadId && !turnId) {
+        matches = true;
+      } else if (!threadId && turnId) {
+        // Turn-only query: must match an explicit turn ID (never unrelated thread-scoped requests)
+        if (entryTurn === turnId) {
+          matches = true;
+        } else {
+          for (const anc of lineage.ancestors) {
+            if (!anc.ambiguous && anc.turnId === turnId) {
+              matches = true;
+              break;
+            }
+          }
+        }
+      } else if (threadId && !turnId) {
+        if (entryThread === threadId) {
+          matches = true;
+        } else {
+          for (const anc of lineage.ancestors) {
+            if (anc.threadId === threadId) {
+              matches = true;
+              break;
+            }
+          }
+        }
+      } else {
+        // Both threadId and turnId specified
+        if (entryThread === threadId && (!entryTurn || entryTurn === turnId)) {
+          matches = true;
+        } else {
+          for (const anc of lineage.ancestors) {
+            if (anc.threadId !== threadId || anc.ambiguous) continue;
+            if (
+              anc.turnId === turnId ||
+              (!anc.turnId &&
+                !this._hasInFlightTurnStartForThread(threadId) &&
+                this._isSoleActiveTurnOnThread(threadId, turnId))
+            ) {
+              matches = true;
+              break;
+            }
+          }
+        }
+      }
+
+      if (!matches) continue;
+      if (markSurfaced) {
+        entry.surfacedForManual = true;
+      }
+
+      const { rootThreadId, rootTurnId } = this._extractRootInfoFromLineage(lineage, entryThread);
+
+      const item = {
         approvalId: entry.approvalId,
         scope: entryTurn ? "turn" : "thread",
         method: entry.method,
         params: entry.params,
         createdAt: entry.createdAt,
-      });
+      };
+      if (rootThreadId) {
+        item.rootThreadId = rootThreadId;
+        if (rootTurnId) {
+          item.rootTurnId = rootTurnId;
+        }
+      }
+      list.push(item);
     }
     return list;
   }
@@ -1442,21 +2850,38 @@ export class CodexAppServerClient {
     const isDecline = policy === "decline";
     if (!isAccept && !isDecline) return null;
 
+    // Finding 4: Distinguish an absent list from an explicitly supplied empty list [].
+    const available = Array.isArray(params?.availableDecisions) ? params.availableDecisions : null;
+    const pickPermittedDecision = (candidates) => {
+      if (available === null) return candidates[0];
+      for (const candidate of candidates) {
+        if (available.includes(candidate)) return candidate;
+      }
+      return null;
+    };
+
     // Never auto-accept humanCommand checkpoints; those require a real human one-time decision.
     if (method === "item/commandExecution/requestApproval" && params?.kind === "humanCommand") {
-      return isDecline ? { decision: "decline" } : null;
+      if (!isDecline) return null;
+      const decision = pickPermittedDecision(["decline", "cancel"]);
+      return decision ? { decision } : null;
     }
 
     switch (method) {
       case "item/commandExecution/requestApproval":
-      case "item/fileChange/requestApproval":
-        return {
-          decision: isDecline
-            ? "decline"
-            : policy === "accept_for_session"
-              ? "acceptForSession"
-              : "accept",
-        };
+      case "item/fileChange/requestApproval": {
+        // Respect availableDecisions without escalating scope:
+        // - accept_for_session may safely narrow to "accept" if "acceptForSession" is unavailable (e.g. codex 0.177.4)
+        // - accept_once never escalates to "acceptForSession"
+        // - decline may safely use "cancel" when "decline" is unavailable
+        const candidates = isDecline
+          ? ["decline", "cancel"]
+          : policy === "accept_for_session"
+            ? ["acceptForSession", "accept"]
+            : ["accept"];
+        const decision = pickPermittedDecision(candidates);
+        return decision ? { decision } : null;
+      }
 
       case "execCommandApproval":
       case "applyPatchApproval":
@@ -1512,29 +2937,6 @@ export class CodexAppServerClient {
 
   _handleServerRequest(conn, msg) {
     const p = msg.params || {};
-    const tracker = this._findExistingTracker(p.threadId, p.turnId);
-    const policy =
-      tracker?.approvalHandling ||
-      (p.threadId ? this.pendingTurnPolicyByThread.get(p.threadId) : null) ||
-      "defer";
-
-    const autoReply = this._tryAutoRespond(msg.method, p, policy);
-    if (autoReply !== null) {
-      try {
-        this._writeJsonOnConn(conn, { jsonrpc: "2.0", id: msg.id, result: autoReply });
-        if (tracker) {
-          tracker.autoApprovedEvents.push({
-            method: msg.method,
-            policy,
-            summary: p.command || p.reason || p.serverName || msg.method,
-          });
-        }
-        return;
-      } catch {
-        // Fall through to manual queue if write failed
-      }
-    }
-
     if (
       msg.method === "account/chatgptAuthTokens/refresh" ||
       msg.method === "attestation/generate"
@@ -1549,64 +2951,131 @@ export class CodexAppServerClient {
       return;
     }
 
+    const originThreadId = normalizeThreadIdFromParams(p);
+    const originTurnId = normalizeTurnIdFromParams(p);
+    const { policy, sourceTracker, lineage } = this._resolveEffectivePolicy(
+      originThreadId,
+      originTurnId
+    );
+
+    const autoReply = this._tryAutoRespond(msg.method, p, policy);
+    if (autoReply !== null) {
+      try {
+        this._writeJsonOnConn(conn, { jsonrpc: "2.0", id: msg.id, result: autoReply });
+        this._recordAutoApproved(msg.method, policy, p, lineage.physicalActive, sourceTracker);
+        return;
+      } catch {
+        // Fall through to manual queue if write failed
+      }
+    }
+
     const approvalId = `apr_${this.nextApprovalSeq++}`;
-    this.pendingApprovals.set(approvalId, {
+    const entry = {
       approvalId,
       rpcId: msg.id,
       method: msg.method,
       params: p,
+      originThreadId,
+      originTurnId,
+      ownerTurnKey: null,
+      ownerExact: false,
+      requiresExactOwner: Boolean(lineage.hasAmbiguousAncestor),
+      surfacedForManual: false,
       createdAt: Date.now(),
       conn,
-    });
-
-    if (tracker) {
-      tracker.notifyWaiters({ outcome: "awaiting_approval", approvalId });
-    }
+    };
+    this._updateEntryOwnerSnapshot(entry, lineage);
+    this.pendingApprovals.set(approvalId, entry);
+    this._notifyApprovalWaiters(entry, lineage);
   }
 
   async safeUnsubscribe(threadId) {
     this.subscribedThreads.delete(threadId);
+    this.internalChildThreads.delete(threadId);
     const conn = this.activeConn;
     if (!threadId || !conn || conn.closed) return;
+    this.expectedThreadCloses.set(threadId, (this.expectedThreadCloses.get(threadId) || 0) + 1);
     try {
-      await this._rawRequestOnConn(conn, "thread/unsubscribe", { threadId }, 5_000);
+      const res = await this._rawRequestOnConn(conn, "thread/unsubscribe", { threadId }, 5_000);
+      if (res?.status === "notSubscribed" || res?.status === "notLoaded") {
+        this._decrementExpectedThreadClose(threadId);
+      }
     } catch {
+      this._decrementExpectedThreadClose(threadId);
       // Ignore if thread was already closed or not subscribed
     }
   }
 
   async _waitOnExistingTracker(tracker, waitTimeoutMs = DEFAULT_WAIT_TIMEOUT_MS) {
-    const existingApprovals = this._getPendingApprovalsForScope(
-      tracker.threadId,
-      tracker.turnId
-    );
-    if (tracker.isTerminal() || existingApprovals.length > 0) {
-      return tracker.toSummary(existingApprovals);
-    }
+    const deadline = Date.now() + Math.max(0, waitTimeoutMs);
+    while (true) {
+      const existingApprovals = this._getPendingApprovalsForScope(
+        tracker.threadId,
+        tracker.turnId,
+        { markSurfaced: true }
+      );
+      if (tracker.isTerminal() || existingApprovals.length > 0) {
+        return tracker.toSummary(existingApprovals);
+      }
 
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        if (this.compactBackgroundSummary) {
+          return tracker.toBackgroundSummary();
+        }
+        const full = tracker.toSummary(existingApprovals);
+        full.status = "running_in_background";
+        return full;
+      }
+
+      const outcome = await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          tracker.waiters.delete(onWake);
+          resolve({ outcome: "timeout" });
+        }, remaining);
+
+        const onWake = (wakeOutcome) => {
+          clearTimeout(timer);
+          resolve(wakeOutcome);
+        };
+        tracker.waiters.add(onWake);
+      });
+
+      if (outcome?.outcome === "timeout") {
+        const approvalsNow = this._getPendingApprovalsForScope(
+          tracker.threadId,
+          tracker.turnId,
+          { markSurfaced: true }
+        );
+        if (tracker.isTerminal() || approvalsNow.length > 0) {
+          return tracker.toSummary(approvalsNow);
+        }
+        if (this.compactBackgroundSummary) {
+          return tracker.toBackgroundSummary();
+        }
+        const full = tracker.toSummary(approvalsNow);
+        full.status = "running_in_background";
+        return full;
+      }
+      // Woken by an event (e.g. approval immediately resolved by server) — loop and re-check against deadline
+    }
+  }
+
+  async _waitForTerminalSettlement(tracker, settleTimeoutMs = 5_000) {
+    if (!tracker || tracker.isTerminal()) return;
+    const timeoutMs = Math.max(0, settleTimeoutMs);
+    if (timeoutMs === 0) return;
     await new Promise((resolve) => {
       const timer = setTimeout(() => {
-        tracker.waiters.delete(onWake);
-        resolve({ outcome: "timeout" });
-      }, waitTimeoutMs);
-
-      const onWake = (outcome) => {
+        tracker.terminalWaiters.delete(onTerminal);
+        resolve();
+      }, timeoutMs);
+      const onTerminal = () => {
         clearTimeout(timer);
-        resolve(outcome);
+        resolve();
       };
-      tracker.waiters.add(onWake);
+      tracker.terminalWaiters.add(onTerminal);
     });
-
-    const approvalsNow = this._getPendingApprovalsForScope(tracker.threadId, tracker.turnId);
-    if (!tracker.isTerminal() && approvalsNow.length === 0) {
-      if (this.compactBackgroundSummary) {
-        return tracker.toBackgroundSummary();
-      }
-      const full = tracker.toSummary(approvalsNow);
-      full.status = "running_in_background";
-      return full;
-    }
-    return tracker.toSummary(approvalsNow);
   }
 
   async getTurnStatus(
@@ -1767,9 +3236,10 @@ export class CodexAppServerClient {
 
     const startToken = Symbol("runTurn");
     let trackedStartThreadId = null;
+    let startState = null;
     if (mode === "resume") {
       trackedStartThreadId = inputThreadId;
-      this._beginInFlightTurnStart(trackedStartThreadId, startToken);
+      startState = this._beginInFlightTurnStart(trackedStartThreadId, startToken);
     }
 
     let threadInfo;
@@ -1815,6 +3285,7 @@ export class CodexAppServerClient {
     } catch (err) {
       if (trackedStartThreadId) {
         this._endInFlightTurnStart(trackedStartThreadId, startToken);
+        this._maybeUnsubscribeThread(trackedStartThreadId);
       }
       throw err;
     }
@@ -1823,18 +3294,20 @@ export class CodexAppServerClient {
     if (!threadId) {
       if (trackedStartThreadId) {
         this._endInFlightTurnStart(trackedStartThreadId, startToken);
+        this._maybeUnsubscribeThread(trackedStartThreadId);
       }
       throw new Error("Failed to obtain threadId from codex app-server");
     }
     if (trackedStartThreadId && trackedStartThreadId !== threadId) {
       this._endInFlightTurnStart(trackedStartThreadId, startToken);
+      this._maybeUnsubscribeThread(trackedStartThreadId);
       trackedStartThreadId = null;
     }
     if (!trackedStartThreadId) {
       trackedStartThreadId = threadId;
-      this._beginInFlightTurnStart(trackedStartThreadId, startToken);
+      startState = this._beginInFlightTurnStart(trackedStartThreadId, startToken);
     }
-    this.subscribedThreads.add(threadId);
+    this._markThreadSubscribed(threadId, startState);
 
     const metadataWarnings = [];
     try {
@@ -1939,12 +3412,19 @@ export class CodexAppServerClient {
         );
       }
 
-      if (
-        !this._hasActiveTurnForThread(threadId) &&
-        !this.pendingTurnPolicyByThread.has(threadId)
-      ) {
-        this.pendingTurnPolicyByThread.set(threadId, approvalHandling);
-        this.pendingTurnPolicyOwnerByThread.set(threadId, startToken);
+      if (!startState.closedUnexpectedly) {
+        if (
+          !this._hasActiveTurnForThread(threadId) &&
+          !this.pendingTurnPolicyByThread.has(threadId)
+        ) {
+          this.pendingTurnPolicyByThread.set(threadId, approvalHandling);
+          this.pendingTurnPolicyOwnerByThread.set(threadId, startToken);
+        }
+        this._setInFlightStartPolicy(threadId, startToken, approvalHandling);
+      }
+      startState.readyForTurnStart = true;
+      if (this.request !== CodexAppServerClient.prototype.request) {
+        startState.turnStartSent = true;
       }
 
       const turnRes = await this.request("turn/start", {
@@ -1963,8 +3443,15 @@ export class CodexAppServerClient {
         throw new Error("codex app-server turn/start did not return a turn.id");
       }
 
+      const effectiveEphemeral =
+        typeof threadInfo?.thread?.ephemeral === "boolean"
+          ? threadInfo.thread.ephemeral
+          : Boolean(ephemeral);
       const tracker = this._getOrCreateTracker(threadId, turnId, approvalHandling, {
         fromNotificationOnly: false,
+        bridgeOwned: true,
+        ephemeral: effectiveEphemeral,
+        rootTurnId: turnRes?.turn?.rootTurnId ?? null,
       });
       this._endInFlightTurnStart(trackedStartThreadId, startToken);
       trackedStartThreadId = null;
@@ -1972,7 +3459,26 @@ export class CodexAppServerClient {
         this.pendingTurnPolicyByThread.delete(threadId);
         this.pendingTurnPolicyOwnerByThread.delete(threadId);
       }
+      // Finding 8 / R3-5 / R3-6: If unexpected thread/closed arrived after subscribing (even across many unrelated closes
+      // or after an earlier turn/started already settled the tracker), ensure terminal settlement AND retire late approvals.
+      if (startState.closedUnexpectedly) {
+        if (!tracker.isTerminal()) {
+          this._settleTracker(
+            tracker,
+            "failed",
+            { message: `Thread '${threadId}' closed unexpectedly before turn completed.` },
+            null
+          );
+        }
+        this._retireApprovalsForExactTurn(threadId, turnId, "thread_closed");
+        if (!this.subscribedThreads.has(threadId)) {
+          this._retireApprovalsForPhysicalThread(threadId, "thread_closed");
+        }
+      }
+      this._reconcilePendingApprovals();
       if (tracker.isTerminal()) {
+        // Finding 6: Re-run descendant cleanup after in-flight start ends so early-completed parents still detach/unsubscribe children.
+        this._cleanupOwnedDescendantsForSettledTracker(tracker);
         this._maybeUnsubscribeThread(threadId);
       }
       for (const mw of metadataWarnings) {
@@ -2009,11 +3515,9 @@ export class CodexAppServerClient {
     const res = await this.request("turn/interrupt", { threadId, turnId });
     const tracker = this.turns.get(`${threadId}:${turnId}`);
     if (tracker && !tracker.isTerminal()) {
-      await this._waitOnExistingTracker(tracker, settleTimeoutMs);
+      await this._waitForTerminalSettlement(tracker, settleTimeoutMs);
     }
-    if (!this._hasPendingApprovalsForThread(threadId)) {
-      await this.safeUnsubscribe(threadId);
-    }
+    this._maybeUnsubscribeThread(threadId);
     return {
       interrupted: true,
       threadId,
@@ -2043,7 +3547,11 @@ export class CodexAppServerClient {
     if (!threadId) {
       throw new Error("Failed to start review thread");
     }
-    this.subscribedThreads.add(threadId);
+    const reviewToken = Symbol("runReview");
+    let trackedReviewStartThreadId = threadId;
+    let activeReviewThreadId = threadId;
+    const reviewStartState = this._beginInFlightTurnStart(trackedReviewStartThreadId, reviewToken);
+    this._markThreadSubscribed(threadId, reviewStartState);
 
     try {
       let target;
@@ -2068,14 +3576,49 @@ export class CodexAppServerClient {
           break;
       }
 
-      this.pendingTurnPolicyByThread.set(threadId, "decline");
-      const revRes = await this.request("review/start", {
-        threadId,
-        target,
-      });
+      if (!reviewStartState.closedUnexpectedly) {
+        if (
+          !this._hasActiveTurnForThread(threadId) &&
+          !this.pendingTurnPolicyByThread.has(threadId)
+        ) {
+          this.pendingTurnPolicyByThread.set(threadId, "decline");
+          this.pendingTurnPolicyOwnerByThread.set(threadId, reviewToken);
+        }
+        this._setInFlightStartPolicy(threadId, reviewToken, "decline");
+      }
+      reviewStartState.readyForTurnStart = true;
+      if (this.request !== CodexAppServerClient.prototype.request) {
+        reviewStartState.turnStartSent = true;
+      }
+      const revCloseWatcher = { closedThreads: new Set() };
+      this.inFlightReviewStarts.add(revCloseWatcher);
+      let revRes;
+      try {
+        revRes = await this.request("review/start", {
+          threadId,
+          target,
+        });
+      } finally {
+        this.inFlightReviewStarts.delete(revCloseWatcher);
+      }
       const reviewThreadId = revRes?.reviewThreadId || threadId;
+      activeReviewThreadId = reviewThreadId;
+      const reviewClosedDuringStart =
+        reviewThreadId === threadId
+          ? reviewStartState.closedUnexpectedly
+          : revCloseWatcher.closedThreads.has(reviewThreadId);
       if (reviewThreadId !== threadId) {
-        this.subscribedThreads.add(reviewThreadId);
+        if (!reviewClosedDuringStart) {
+          this._markThreadSubscribed(reviewThreadId);
+        }
+        // Finding 10: A detached review thread is not a subagent child of an auxiliary source turn.
+        this.parentByChildThread.delete(reviewThreadId);
+        this.internalChildThreads.delete(reviewThreadId);
+        for (const t of this.turns.values()) {
+          if (t.threadId === threadId) {
+            t.linkedChildThreads.delete(reviewThreadId);
+          }
+        }
       }
       const turnId = revRes?.turn?.id;
       if (!turnId) {
@@ -2084,17 +3627,38 @@ export class CodexAppServerClient {
       const tracker = this._getOrCreateTracker(reviewThreadId, turnId, "decline", {
         isReviewTurn: true,
         fromNotificationOnly: false,
+        bridgeOwned: true,
+        ephemeral: Boolean(ephemeral),
       });
+      this._endInFlightTurnStart(trackedReviewStartThreadId, reviewToken);
+      trackedReviewStartThreadId = null;
+      if (this.pendingTurnPolicyOwnerByThread.get(threadId) === reviewToken) {
+        this.pendingTurnPolicyByThread.delete(threadId);
+        this.pendingTurnPolicyOwnerByThread.delete(threadId);
+      }
       this._reconcileOrphanReviewTurnTrackers(reviewThreadId, turnId);
       if (reviewThreadId !== threadId) {
         this._reconcileOrphanReviewTurnTrackers(threadId, null);
+        this._maybeUnsubscribeThread(threadId);
       }
-      if (tracker.isTerminal()) {
-        this.pendingTurnPolicyByThread.delete(threadId);
-        this._maybeUnsubscribeThread(reviewThreadId);
-        if (reviewThreadId !== threadId) {
-          this._maybeUnsubscribeThread(threadId);
+      if (reviewClosedDuringStart) {
+        if (!tracker.isTerminal()) {
+          this._settleTracker(
+            tracker,
+            "failed",
+            { message: `Thread '${reviewThreadId}' closed unexpectedly before turn completed.` },
+            null
+          );
         }
+        this._retireApprovalsForExactTurn(reviewThreadId, turnId, "thread_closed");
+        if (!this.subscribedThreads.has(reviewThreadId)) {
+          this._retireApprovalsForPhysicalThread(reviewThreadId, "thread_closed");
+        }
+      }
+      this._reconcilePendingApprovals();
+      if (tracker.isTerminal()) {
+        this._cleanupOwnedDescendantsForSettledTracker(tracker);
+        this._maybeUnsubscribeThread(reviewThreadId);
       }
       const summary = await this._waitOnExistingTracker(tracker, waitTimeoutMs);
       if (summary.status === "running_in_background" && this.compactBackgroundSummary) {
@@ -2109,9 +3673,21 @@ export class CodexAppServerClient {
         ...summary,
       };
     } catch (err) {
-      this.pendingTurnPolicyByThread.delete(threadId);
+      if (trackedReviewStartThreadId) {
+        this._endInFlightTurnStart(trackedReviewStartThreadId, reviewToken);
+        trackedReviewStartThreadId = null;
+      }
+      if (this.pendingTurnPolicyOwnerByThread.get(threadId) === reviewToken) {
+        this.pendingTurnPolicyByThread.delete(threadId);
+        this.pendingTurnPolicyOwnerByThread.delete(threadId);
+      }
       this._reconcileOrphanReviewTurnTrackers(threadId, null);
       this._maybeUnsubscribeThread(threadId);
+      // Finding 10: Also clean up detached reviewThreadId if review/start returned malformed response after subscribing it.
+      if (activeReviewThreadId && activeReviewThreadId !== threadId) {
+        this._reconcileOrphanReviewTurnTrackers(activeReviewThreadId, null);
+        this._maybeUnsubscribeThread(activeReviewThreadId);
+      }
       throw err;
     }
   }
@@ -2159,7 +3735,6 @@ export class CodexAppServerClient {
         }
         if (
           Array.isArray(params?.availableDecisions) &&
-          params.availableDecisions.length > 0 &&
           !params.availableDecisions.includes(decision)
         ) {
           throw new Error(
@@ -2170,9 +3745,18 @@ export class CodexAppServerClient {
         break;
       }
 
-      case "item/fileChange/requestApproval":
+      case "item/fileChange/requestApproval": {
+        if (
+          Array.isArray(params?.availableDecisions) &&
+          !params.availableDecisions.includes(decision)
+        ) {
+          throw new Error(
+            `Decision '${decision}' is not in availableDecisions (${JSON.stringify(params.availableDecisions)}).`
+          );
+        }
         resultPayload = { decision };
         break;
+      }
 
       case "execCommandApproval":
       case "applyPatchApproval":
@@ -2248,36 +3832,83 @@ export class CodexAppServerClient {
         break;
     }
 
+    // Snapshot physical identity and wait target before sending reply and deleting the pending entry
+    // Finding 5: Resolve lineage using the exact same source of truth as listing so listing, ack, and waiting agree.
+    const originThreadId = pending.originThreadId ?? normalizeThreadIdFromParams(params);
+    const originTurnId = pending.originTurnId ?? normalizeTurnIdFromParams(params);
+    const physicalTracker =
+      originThreadId && originTurnId
+        ? this.turns.get(`${originThreadId}:${originTurnId}`) || null
+        : null;
+
+    const lineage = this._resolveApprovalLineage(
+      originThreadId,
+      originTurnId,
+      pending.ownerTurnKey ?? null,
+      {
+        pinnedOwnerExact: Boolean(pending.ownerExact),
+        requireExactOwner: Boolean(pending.requiresExactOwner),
+      }
+    );
+    const {
+      rootThreadId,
+      rootTurnId,
+      rootTracker: ownerRootTracker,
+    } = this._extractRootInfoFromLineage(lineage, originThreadId);
+
+    let waitTracker = null;
+    if (waitTimeoutMs > 0) {
+      if (physicalTracker?.bridgeOwned) {
+        waitTracker = physicalTracker;
+      } else if (
+        ownerRootTracker &&
+        ownerRootTracker.bridgeOwned &&
+        !ownerRootTracker.isTerminal()
+      ) {
+        waitTracker = ownerRootTracker;
+      } else if (rootThreadId) {
+        // Known root turn (e.g. B before its turn/start binds, or an already-terminal root) must never fall back to another turn.
+        waitTracker = null;
+      } else if (physicalTracker) {
+        waitTracker = physicalTracker;
+      } else if (originThreadId && !originTurnId) {
+        waitTracker = this._findSoleActiveTrackerForThread(originThreadId, {
+          bridgeOwnedOnly: true,
+        });
+      }
+    }
+
     this._writeJsonOnConn(conn, { jsonrpc: "2.0", id: rpcId, result: resultPayload });
     this.pendingApprovals.delete(approvalId);
-    this.resolvedApprovalHistory.set(approvalId, {
+    this._recordResolvedApproval(approvalId, {
       resolvedAt: Date.now(),
       method,
       decision,
     });
 
-    const threadId = params?.threadId ?? null;
-    const turnId = params?.turnId ?? null;
-    if (threadId && turnId && waitTimeoutMs > 0) {
-      const tracker = this.turns.get(`${threadId}:${turnId}`);
-      if (tracker) {
-        const summary = await this._waitOnExistingTracker(tracker, waitTimeoutMs);
-        this._maybeUnsubscribeThread(threadId);
-        return summary;
-      }
+    // Run physical thread cleanup independently of any longer root wait
+    if (originThreadId) {
+      this._maybeUnsubscribeThread(originThreadId);
     }
 
-    if (threadId) {
-      this._maybeUnsubscribeThread(threadId);
+    if (waitTimeoutMs > 0 && waitTracker) {
+      const summary = await this._waitOnExistingTracker(waitTracker, waitTimeoutMs);
+      this._maybeUnsubscribeThread(waitTracker.threadId);
+      return summary;
+    }
+
+    if (rootThreadId && rootThreadId !== originThreadId) {
+      this._maybeUnsubscribeThread(rootThreadId);
     }
     return {
       resolved: true,
       approvalId,
       method,
       decision,
-      scope: turnId ? "turn" : "thread",
-      threadId,
-      turnId,
+      scope: originTurnId ? "turn" : "thread",
+      threadId: originThreadId,
+      turnId: originTurnId,
+      ...(rootThreadId ? { rootThreadId, rootTurnId } : {}),
     };
   }
 

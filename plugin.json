@@ -1,7 +1,7 @@
 {
   "name": "codex-bridge",
   "displayName": "Codex App Bridge",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "description": "Stateful JSON-RPC 2.0 bridge between Antigravity and Codex App Server: inspect/fork/organize persisted Codex Desktop threads without session lock conflicts, forward interactive approvals, and invoke Codex macOS Computer Use.",
   "author": {
     "name": "JLA97",

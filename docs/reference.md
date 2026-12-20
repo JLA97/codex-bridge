@@ -43,7 +43,7 @@ For Claude Code, Cursor or another stdio MCP client, point the client at the lau
 - For code reviews, run Round 1 on the full baseline diff with `codex_review_start` (note: `instructions` is forwarded only when `targetType: "custom"`; for routine iterations, skip unrelated historical debt unless directly coupled to or broken by the change). After fixes, recheck on the idle review thread with `codex_turn_send` (`mode: "resume"`, `approvalHandling: "decline"`), sending only the incremental fix delta since the prior reviewed state and open findings under Issue Freeze.
 - Forks and resumed threads inherit sandbox and reviewer settings. When reopening a saved thread, pass custom `writableRoots` and `networkAccess` again if the task depends on them.
 - Check `codex_capabilities` for available connectors and macOS Computer Use. A turn with `useComputerUse: true` checks for an active `cua_repl` tool or the legacy `computer-use` skill before starting.
-- For interactive approvals, use the persistent MCP server. When a turn returns `awaiting_approval`, show the operation or question to the user and relay their decision with `codex_approval_respond`.
+- For interactive approvals, use the persistent MCP server. When a turn (or a Codex-spawned subagent under it) returns `awaiting_approval`, show the operation or question to the user and relay their decision with `codex_approval_respond`. For internal subagent approvals owned by an active parent turn, `codex_approval_respond` with `waitTimeoutMs > 0` resumes waiting on the parent turn, while `waitTimeoutMs: 0` returns immediate physical acknowledgment (including `rootThreadId`/`rootTurnId`).
 
 ## MCP tools
 
@@ -53,10 +53,10 @@ For Claude Code, Cursor or another stdio MCP client, point the client at the lau
 | `codex_thread_list` | Browse active or archived `Codex.app` threads (filter by `cwd`, `searchTerm`, `sectionId`, `cursor`) without session locks. |
 | `codex_thread_read` | Read persisted turns, messages, commands, file changes, MCP calls, and observed `contextCompacted` flags of any thread without locking it. |
 | `codex_turn_send` | Start a `"new"` thread, `"fork"` an open Desktop thread, or `"resume"` an idle thread (`sandbox`, `networkAccess`, `writableRoots`, `useComputerUse`, `approvalHandling`, 120s default wait window). Returns compact `running_in_background` progress on timeout, or full outputs plus `tokenUsage` and `contextCompacted` on terminal/approval states. |
-| `codex_turn_status` | Poll an active background turn (`status: "running_in_background"`, 120s default wait window) until completion or approval; intermediate timeouts return compact progress without repeating bulky outputs. |
-| `codex_pending_approvals` | Inspect queued command, file, permission, user-input, or MCP elicitation callbacks. |
-| `codex_approval_respond` | Send an explicit decision (`accept`, `acceptForSession`, `decline`, `cancel`) and continue waiting on the turn (120s default wait window; `0` returns acknowledgment immediately). |
-| `codex_turn_interrupt` | Cancel a running Codex turn, await its terminal event, and release the thread subscription. |
+| `codex_turn_status` | Poll an active background turn (`status: "running_in_background"`, 120s default wait window) until completion or approval; waits on local session notifications (zero extra history RPCs, safe for ephemeral threads), surfaces verified subagent approvals, and returns compact progress on intermediate timeouts. |
+| `codex_pending_approvals` | Inspect queued command, file, permission, user-input, or MCP elicitation callbacks (thread/turn filters include verified descendant subagent requests). |
+| `codex_approval_respond` | Send an explicit decision (`accept`, `acceptForSession`, `decline`, `cancel`) and continue waiting on the owning turn (120s default wait window; `0` returns physical acknowledgment immediately). |
+| `codex_turn_interrupt` | Cancel a running Codex turn, wait briefly for terminal settlement (returning the observed status if settlement times out), and release the thread subscription once no active turns or approvals remain. |
 | `codex_review_start` | Run Codex's native code reviewer (`review/start`, 120s default wait window) on uncommitted changes, branches, commits, or custom instructions (`instructions` applies only to `targetType: "custom"`). |
 | `codex_thread_organize` | Rename threads, move threads across `Codex.app` sidebar sections, or archive/unarchive threads. |
 
