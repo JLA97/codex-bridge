@@ -1,9 +1,9 @@
 # Codex Bridge Collaboration Triggers
 
-In the situations below, **briefly offer** to involve Codex (unless the user already asked for Codex or authorized Codex collaboration in this conversation, in which case proceed directly). Once engaged, load and follow the `codex-collab` skill:
+Skip routine edits. At the checkpoints below, involve Codex via `codex-collab` if authorized. Without authorization, briefly offer once and wait for consent before sharing. Do not repeat pending or declined offers.
 
-- **Cross-Model Code Review**: After completing a **non-trivial code change** (multi-file edits, core logic/state transitions, concurrency, protocol/API boundaries, auth/security, or risky refactors). Skip for trivial edits.
-- **Second-Opinion Diagnosis**: When root-causing a stubborn bug or failing test remains stuck after **2+ investigation rounds**.
-- **Design Consultation**: Before committing to a **high-impact architecture choice, complex refactor, or plan with significant trade-offs**.
+- **Planning.** Seek design input before major architectural decisions, complex refactors, or plans with significant trade-offs. Consider simpler options.
+- **Investigation.** Seek a second diagnosis after two rounds of testing hypotheses without progress. If scope grows or corrections recur, revisit the user's goal.
+- **Delivery.** Seek independent review after consequential changes, including cross-file refactors and changes to core logic, concurrency, permissions, or protocol and API contracts. Check the evidence for completion.
 
-Always triage Codex's feedback critically against real code and invariants — fix real defects, not over-defensive boilerplate or out-of-scope churn.
+Combine related questions when useful. Verify findings against the code and keep fixes in scope.

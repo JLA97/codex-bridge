@@ -3,7 +3,7 @@ import { CodexAppServerClient, DEFAULT_WAIT_TIMEOUTS } from "./app-server-client
 import { TOOL_DEFINITIONS, executeTool } from "./tools.mjs";
 
 const SERVER_NAME = "codex-bridge";
-const SERVER_VERSION = "0.2.3";
+const SERVER_VERSION = "0.2.4";
 const SUPPORTED_MCP_PROTOCOLS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const PREFERRED_FALLBACK_PROTOCOL = "2025-03-26";
 const MAX_MCP_BUFFER_BYTES = 16 * 1024 * 1024; // 16 MiB cap
