@@ -677,6 +677,48 @@ test("resolveTurnSandboxPolicy matrix, inheritance, merging, and path validation
   }
 });
 
+test("codex_turn_send describes independent advice and forwards follow-ups without copying prior prompts", async () => {
+  const { executeTool, TOOL_DEFINITIONS } = await import("../server/tools.mjs");
+  const tool = TOOL_DEFINITIONS.find(t => t.name === "codex_turn_send");
+  assert.deepEqual(tool.inputSchema.required, ["prompt"]);
+  assert.match(tool.description, /withhold your theory/i);
+  assert.match(tool.description, /resume.*fork.*inherit/i);
+  assert.match(tool.inputSchema.properties.prompt.description, /independent.*evidence/i);
+
+  const { CodexAppServerClient } = await import("../server/app-server-client.mjs");
+  const client = new CodexAppServerClient({ idleShutdownMs: 0 });
+  const requests = [];
+  client.ensureConnected = async () => ({});
+  client.request = async (method, params) => {
+    if (method === "thread/unsubscribe") return {};
+    requests.push({ method, params });
+    if (method === "thread/start" || method === "thread/resume") {
+      return { thread: { id: "advisor" }, sandbox: { type: "readOnly" } };
+    }
+    assert.equal(method, "turn/start");
+    const turn = { id: "turn-" + requests.length, status: "completed", items: [] };
+    queueMicrotask(() => client._handleNotification({
+      method: "turn/completed", params: { threadId: params.threadId, turn },
+    }));
+    return { turn };
+  };
+  const options = { sandbox: "read-only", approvalPolicy: "never", approvalHandling: "decline" };
+  const question = "Independently assess how to handle retries without double charges.";
+  const delta = "Evaluate Bluebird, which merges equal amounts within eight seconds.";
+  const first = await executeTool(client, tool.name, { ...options, prompt: question });
+  const next = await executeTool(client, tool.name, {
+    ...options, mode: "resume", threadId: first.threadId, prompt: delta,
+  });
+  assert.equal(next.threadId, first.threadId);
+  assert.deepEqual(requests.map(r => r.method), ["thread/start", "turn/start", "thread/resume", "turn/start"]);
+  assert.equal(requests[2].params.threadId, first.threadId);
+  for (const index of [0, 2]) {
+    assert.equal(requests[index].params.sandbox, "read-only");
+    assert.equal(requests[index].params.approvalPolicy, "never");
+  }
+  assert.deepEqual([requests[1], requests[3]].map(r => r.params.input.map(part => part.text)), [[question], [delta]]);
+});
+
 test("codex_turn_send runTurn sandboxPolicy wiring, pre-flight fail-fast, and unsubscribe cleanup", async () => {
   const { CodexAppServerClient } = await import(
     pathToFileURL(path.join(PLUGIN_DIR, "server", "app-server-client.mjs")).href

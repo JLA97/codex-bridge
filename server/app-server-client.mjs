@@ -1004,7 +1004,7 @@ export class CodexAppServerClient {
           clientInfo: {
             name: "antigravity-codex-bridge",
             title: "Antigravity Codex Bridge",
-            version: "0.2.4",
+            version: "0.2.5",
           },
           capabilities: {
             experimentalApi: true,

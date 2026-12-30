@@ -179,7 +179,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "codex_turn_send",
     description:
-      `Send a task/turn to Codex via codex app-server. Supports creating a new thread ('new', default), branching from persisted history ('fork'), or continuing an idle thread ('resume' — preferred for follow-ups on the same task to preserve context and prompt cache). Supports decoupled sandbox network access (\`networkAccess\`) and extra writable directories (\`writableRoots\`), macOS Computer Use (\`useComputerUse: true\`), and interactive approval forwarding (\`approvalHandling: 'defer'\`). Terminal and approval summaries include full outputs plus \`tokenUsage\` and \`contextCompacted\`. Returns compact \`running_in_background\` progress after \`waitTimeoutMs\` (default ${DEFAULT_WAIT_TIMEOUTS.codex_turn_send}ms, configurable via ${WAIT_TIMEOUT_ENV_VAR}) with \`threadId\` and \`turnId\` for \`codex_turn_status\`.`,
+      `Send a task to Codex. For advice use sandbox "read-only", approvalPolicy "never" and approvalHandling "decline" on every turn. Start new for independent judgment and withhold your theory unless evaluating that proposal. Report empty answers or echoes as gaps. Do not repeat the request. Resume an idle thread for a distinct follow-up. Forks inherit history. Supports \`networkAccess\`, \`writableRoots\`, macOS Computer Use and interactive approvals. Terminal and approval summaries include full outputs plus \`tokenUsage\` and \`contextCompacted\`. Returns compact \`running_in_background\` progress after \`waitTimeoutMs\` (default ${DEFAULT_WAIT_TIMEOUTS.codex_turn_send}ms, configurable via ${WAIT_TIMEOUT_ENV_VAR}) with \`threadId\` and \`turnId\` for \`codex_turn_status\`.`,
     inputSchema: {
       type: "object",
       properties: {
@@ -195,7 +195,7 @@ export const TOOL_DEFINITIONS = [
         },
         prompt: {
           type: "string",
-          description: "Task instructions or message to send to Codex.",
+          description: "Task instructions. For advice give the goal, constraints, observations, paths or diff baseline and a concrete question. Ask Codex to assess independently, treat proposals as unverified, distinguish its own checks from reports and give evidence. On resume send only the new evidence, disagreement or clarification.",
         },
         cwd: {
           type: "string",
@@ -410,7 +410,7 @@ export const TOOL_DEFINITIONS = [
         instructions: {
           type: "string",
           description:
-            "Custom review instructions when targetType='custom' (ignored for other targetTypes).",
+            "Only forwarded for targetType='custom'. Include the diff baseline in custom instructions. If extra constraints matter, use custom or a fresh read-only codex_turn_send.",
         },
         ephemeral: {
           type: "boolean",

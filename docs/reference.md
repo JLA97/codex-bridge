@@ -36,6 +36,15 @@ For Claude Code, Cursor or another stdio MCP client, point the client at the lau
 }
 ```
 
+## Independent advice and follow-ups
+
+Before requesting advice, identify a decision the answer could change. Run a quick decisive check first when possible. Use `codex_turn_send` with `sandbox: "read-only"`, `approvalPolicy: "never"` and `approvalHandling: "decline"` for each advisory turn. Keep the returned `threadId`.
+
+1. For an independent design, start a new thread with the goal, constraints, observations and relevant file paths. For example, “Clients retry after timeouts. A user may make two valid payments of the same amount. How can we avoid duplicate charges while preserving both payments?”
+2. To test a candidate against that answer, resume the idle thread with just the follow-up. “What breaks if we merge equal amounts within eight seconds?” If the task is solely to assess that proposal, include it in the first request.
+
+Stop when the evidence settles the decision. Use `fork` for alternatives that benefit from shared history. Use `new` for an independent judgment because a fork inherits previous assumptions.
+
 ## Working with Codex Desktop
 
 - Read saved conversations with `codex_thread_list` and `codex_thread_read`. They read persisted history without resuming a thread or taking it away from an open desktop window. In-flight messages may still be missing from the saved history.
